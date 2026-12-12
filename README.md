@@ -17,7 +17,7 @@ Prywatny tracker inwestycji w przedmioty ze **Steam Community Market**. Zapisuje
 
 - **Python 3.10 lub nowszy** ([python.org](https://www.python.org/downloads/); na Windowsie zaznacz w instalatorze „Add python.exe to PATH”),
 - **git** (albo pobranie projektu jako ZIP z GitHuba),
-- do pracy 24/7: **serwer z Ubuntu 22.04 lub 24.04** z dostępem przez SSH i uprawnieniami `sudo` (np. darmowa maszyna w Oracle Cloud).
+- do pracy 24/7: **serwer z Ubuntu** (20.04 lub nowszym) z dostępem przez SSH i uprawnieniami `sudo` (np. darmowa maszyna w Oracle Cloud). Jeśli systemowy Python jest starszy niż 3.10 (np. Ubuntu 20.04 ma 3.8), skrypt instalacyjny sam pobierze Pythona 3.12 przez [uv](https://docs.astral.sh/uv/), nie ruszając systemowego.
 
 ---
 
@@ -141,7 +141,7 @@ bash deploy/install.sh
 
 Skrypt:
 
-1. instaluje potrzebne pakiety (Python, venv, sqlite3),
+1. instaluje potrzebne pakiety (Python, venv, sqlite3, curl), a gdy systemowy Python jest starszy niż 3.10 — Pythona 3.12 przez uv,
 2. tworzy środowisko `.venv` i instaluje biblioteki,
 3. tworzy plik ustawień `/etc/steam-tracker.env`,
 4. instaluje i uruchamia usługi:

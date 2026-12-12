@@ -16,11 +16,34 @@ fi
 
 echo "==> Pakiety systemowe"
 sudo apt-get update -qq
-sudo apt-get install -y -qq python3 python3-venv sqlite3 > /dev/null
+sudo apt-get install -y -qq python3 python3-venv sqlite3 curl > /dev/null
+
+# Python 3.10 lub nowszy. Starsze Ubuntu (np. 20.04 ma 3.8) dostaje osobnego
+# Pythona 3.12 przez uv — w katalogu domowym, bez ruszania systemowego.
+py_ok() { "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; }
+
+PY="python3"
+if ! py_ok python3; then
+  echo "==> Systemowy $(python3 -V 2>&1) jest za stary — instaluję Pythona 3.12 przez uv"
+  UV="$(command -v uv || true)"
+  if [ -z "$UV" ]; then
+    if [ ! -x "$HOME/.local/bin/uv" ]; then
+      curl -LsSf https://astral.sh/uv/install.sh | sh
+    fi
+    UV="$HOME/.local/bin/uv"
+  fi
+  "$UV" python install 3.12
+  PY="$("$UV" python find 3.12)"
+fi
+echo "    Python: $("$PY" -V 2>&1)"
 
 echo "==> Środowisko Pythona w $APP_DIR/.venv"
+if [ -x "$APP_DIR/.venv/bin/python" ] && ! py_ok "$APP_DIR/.venv/bin/python"; then
+  echo "    stare środowisko na za starym Pythonie — tworzę od nowa"
+  rm -rf "$APP_DIR/.venv"
+fi
 if [ ! -x "$APP_DIR/.venv/bin/python" ]; then
-  python3 -m venv "$APP_DIR/.venv"
+  "$PY" -m venv "$APP_DIR/.venv"
 fi
 "$APP_DIR/.venv/bin/pip" install -q --upgrade pip
 "$APP_DIR/.venv/bin/pip" install -q -r "$APP_DIR/requirements.txt"
