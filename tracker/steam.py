@@ -13,8 +13,10 @@ Steam limituje zapytania na adres IP i nie podaje oficjalnych limitów, dlatego:
 from __future__ import annotations
 
 import random
+import re
 import time
 from dataclasses import dataclass
+from urllib.parse import unquote
 
 import requests
 
@@ -25,7 +27,22 @@ PRICEOVERVIEW_URL = "https://steamcommunity.com/market/priceoverview/"
 # kody walut Steama (ECurrencyCode)
 CURRENCY_CODES = {"USD": 1, "GBP": 2, "EUR": 3, "CHF": 4, "PLN": 6}
 
-USER_AGENT = "steam-tracker/0.1 (prywatny tracker cen; github.com/jakubgierek)"
+USER_AGENT = "steam-tracker/0.2 (prywatny tracker cen; github.com/jakubgierek)"
+
+
+_LISTING_URL = re.compile(r"steamcommunity\.com/market/listings/(\d+)/([^?#]+)", re.IGNORECASE)
+
+
+def parse_market_url(text: str) -> tuple[int, str] | None:
+    """Link do przedmiotu na rynku -> (appid, market_hash_name).
+
+    'https://steamcommunity.com/market/listings/730/AK-47%20%7C%20Redline%20%28Field-Tested%29'
+    -> (730, 'AK-47 | Redline (Field-Tested)'). Dla zwykłej nazwy zwraca None.
+    """
+    match = _LISTING_URL.search(text.strip())
+    if not match:
+        return None
+    return int(match.group(1)), unquote(match.group(2).rstrip("/"))
 
 
 class RateLimited(Exception):

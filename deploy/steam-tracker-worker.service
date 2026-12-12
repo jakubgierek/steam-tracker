@@ -1,0 +1,23 @@
+[Unit]
+Description=Steam Tracker - pobieranie cen
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+EnvironmentFile=-/etc/steam-tracker.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@DIR@/.venv/bin/python -m tracker worker
+Restart=always
+RestartSec=30
+# ograniczenia: zapis tylko do folderu z bazą
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=@DIR@/data
+
+[Install]
+WantedBy=multi-user.target

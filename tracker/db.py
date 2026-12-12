@@ -1,26 +1,61 @@
-"""Baza SQLite: lista przedmiotów z ilościami i historia pobranych cen."""
+"""Baza SQLite: przedmioty, transakcje (kupno/sprzedaż), historia cen i stan workera.
+
+Kwoty są w groszach (liczby całkowite). Czasy techniczne są w UTC (ISO 8601),
+a daty transakcji i dzień pobrania ceny (`prices.day`) — w lokalnej strefie czasowej.
+"""
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+SCHEMA_VERSION = 2
+DEFAULT_TZ = "Europe/Warsaw"
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS items (
     id               INTEGER PRIMARY KEY,
     appid            INTEGER NOT NULL DEFAULT 730,
     market_hash_name TEXT    NOT NULL,
-    quantity         INTEGER NOT NULL CHECK (quantity > 0),
     added_at         TEXT    NOT NULL,
+    status           TEXT    NOT NULL DEFAULT 'ok',   -- ok | not_found
+    last_ok_at       TEXT,                            -- ostatnie udane pobranie ceny (UTC)
+    last_try_at      TEXT,                            -- ostatnia próba (UTC)
+    next_try_at      TEXT,                            -- nie pytać wcześniej niż (UTC)
+    fail_count       INTEGER NOT NULL DEFAULT 0,      -- nieudane próby z rzędu
+    last_error       TEXT,
+    force_refresh    INTEGER NOT NULL DEFAULT 0,      -- 1 = pobierz jak najszybciej
     UNIQUE (appid, market_hash_name)
 );
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id          INTEGER PRIMARY KEY,
+    item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    kind        TEXT    NOT NULL CHECK (kind IN ('buy', 'sell')),
+    quantity    INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price  INTEGER NOT NULL CHECK (unit_price >= 0),  -- za sztukę, w groszach
+    date        TEXT    NOT NULL,                          -- YYYY-MM-DD (czas lokalny)
+    note        TEXT,
+    estimated   INTEGER NOT NULL DEFAULT 0,                -- 1 = cena szacunkowa do poprawienia
+    created_at  TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tx_item_date ON transactions (item_id, date);
 
 CREATE TABLE IF NOT EXISTS prices (
     id          INTEGER PRIMARY KEY,
     item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
-    fetched_at  TEXT    NOT NULL,   -- czas UTC w ISO 8601
+    fetched_at  TEXT    NOT NULL,   -- UTC, ISO 8601
+    day         TEXT    NOT NULL,   -- YYYY-MM-DD w lokalnej strefie (do wykresu dziennego)
     currency    TEXT    NOT NULL,
     lowest      INTEGER,            -- najniższa oferta, w groszach
     median      INTEGER,            -- mediana transakcji, w groszach
@@ -28,7 +63,21 @@ CREATE TABLE IF NOT EXISTS prices (
 );
 
 CREATE INDEX IF NOT EXISTS idx_prices_item_time ON prices (item_id, fetched_at);
+CREATE INDEX IF NOT EXISTS idx_prices_item_day ON prices (item_id, day);
+
+CREATE TABLE IF NOT EXISTS fetch_log (
+    id       INTEGER PRIMARY KEY,
+    ts       TEXT    NOT NULL,      -- UTC
+    item_id  INTEGER,
+    outcome  TEXT    NOT NULL,      -- ok | not_found | error | ratelimited
+    detail   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_fetch_log_ts ON fetch_log (ts);
 """
+
+
+# ---------- modele ----------
 
 
 @dataclass
@@ -36,12 +85,31 @@ class Item:
     id: int
     appid: int
     name: str
-    quantity: int
+    added_at: str
+    status: str = "ok"
+    last_ok_at: str | None = None
+    last_try_at: str | None = None
+    next_try_at: str | None = None
+    fail_count: int = 0
+    last_error: str | None = None
+    force_refresh: int = 0
     lowest: int | None = None
     median: int | None = None
     volume: int | None = None
     fetched_at: str | None = None
-    currency: str | None = None
+
+
+@dataclass
+class Transaction:
+    id: int
+    item_id: int
+    kind: str
+    quantity: int
+    unit_price: int
+    date: str
+    note: str | None = None
+    estimated: int = 0
+    created_at: str = ""
 
 
 class ItemNotFound(Exception):
@@ -54,23 +122,192 @@ class AmbiguousItem(Exception):
         super().__init__(", ".join(m.name for m in matches))
 
 
-def now_utc() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+class CurrencyMismatch(Exception):
+    pass
 
 
-def connect(path: str | Path) -> sqlite3.Connection:
+# ---------- czas ----------
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def from_iso(text: str | None) -> datetime | None:
+    if not text:
+        return None
+    dt = datetime.fromisoformat(text)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def local_day(dt: datetime, tz: str = DEFAULT_TZ) -> str:
+    return dt.astimezone(ZoneInfo(tz)).date().isoformat()
+
+
+def today(tz: str = DEFAULT_TZ) -> str:
+    return local_day(now_utc(), tz)
+
+
+# ---------- połączenie i migracje ----------
+
+
+def connect(path: str | Path, tz: str = DEFAULT_TZ) -> sqlite3.Connection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000")
+    try:
+        _migrate(conn, path, tz)
+    except Exception:
+        conn.close()
+        raise
+    conn.execute("PRAGMA journal_mode = WAL")  # worker i panel jednocześnie
+    conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(SCHEMA)
     return conn
 
 
-_LATEST_SQL = """
-SELECT i.id, i.appid, i.market_hash_name AS name, i.quantity,
-       p.lowest, p.median, p.volume, p.fetched_at, p.currency
+def _create_schema(conn: sqlite3.Connection) -> None:
+    # bez executescript(): ono samo zatwierdza transakcję, a migracja musi być niepodzielna
+    for statement in SCHEMA.split(";"):
+        if statement.strip():
+            conn.execute(statement)
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate(conn: sqlite3.Connection, path: Path, tz: str) -> None:
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        return
+
+    # worker i panel mogą wystartować razem — migrację robi tylko pierwszy, drugi czeka na blokadę
+    conn.execute("PRAGMA foreign_keys = OFF")  # inaczej przebudowa tabel skasowałaby historię cen
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            conn.execute("COMMIT")
+            return
+        tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "items" in tables and "quantity" in _columns(conn, "items"):
+            backup = path.with_name(path.name + ".v1-backup")
+            if not backup.exists():
+                shutil.copy2(path, backup)  # kopia bezpieczeństwa bazy z etapu 1
+            _migrate_v1(conn, tz)
+        else:
+            _create_schema(conn)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate_v1(conn: sqlite3.Connection, tz: str) -> None:
+    """Etap 1 miał ilość zapisaną przy przedmiocie i nie znał cen zakupu.
+
+    Każdy przedmiot dostaje jedną transakcję kupna z tą ilością. Ceną zakupu zostaje
+    pierwsza pobrana cena (mediana, a bez niej najniższa oferta), oznaczona jako
+    szacunkowa — do poprawienia w panelu. Działa wewnątrz transakcji z _migrate().
+    """
+    old_items = conn.execute("SELECT id, appid, market_hash_name, quantity, added_at FROM items").fetchall()
+    old_prices = conn.execute(
+        "SELECT id, item_id, fetched_at, currency, lowest, median, volume FROM prices ORDER BY id"
+    ).fetchall()
+
+    conn.execute("ALTER TABLE items RENAME TO items_v1")
+    conn.execute("ALTER TABLE prices RENAME TO prices_v1")
+    conn.execute("DROP INDEX IF EXISTS idx_prices_item_time")
+    _create_schema(conn)
+
+    currencies = set()
+    last_ok: dict[int, str] = {}
+    for p in old_prices:
+        fetched = from_iso(p["fetched_at"])
+        conn.execute(
+            "INSERT INTO prices (id, item_id, fetched_at, day, currency, lowest, median, volume) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (p["id"], p["item_id"], iso(fetched), local_day(fetched, tz), p["currency"],
+             p["lowest"], p["median"], p["volume"]),
+        )
+        currencies.add(p["currency"])
+        last_ok[p["item_id"]] = iso(fetched)
+
+    created = iso(now_utc())
+    for it in old_items:
+        conn.execute(
+            "INSERT INTO items (id, appid, market_hash_name, added_at, last_ok_at) VALUES (?, ?, ?, ?, ?)",
+            (it["id"], it["appid"], it["market_hash_name"], it["added_at"], last_ok.get(it["id"])),
+        )
+        first = conn.execute(
+            "SELECT median, lowest FROM prices WHERE item_id = ? ORDER BY fetched_at, id LIMIT 1", (it["id"],)
+        ).fetchone()
+        unit = 0
+        if first is not None:
+            unit = first["median"] if first["median"] is not None else (first["lowest"] or 0)
+        conn.execute(
+            "INSERT INTO transactions (item_id, kind, quantity, unit_price, date, note, estimated, created_at) "
+            "VALUES (?, 'buy', ?, ?, ?, ?, 1, ?)",
+            (it["id"], it["quantity"], unit, local_day(from_iso(it["added_at"]), tz),
+             "z etapu 1 — uzupełnij cenę zakupu", created),
+        )
+
+    if len(currencies) == 1:
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('currency', ?)", (currencies.pop(),))
+
+    conn.execute("DROP TABLE prices_v1")
+    conn.execute("DROP TABLE items_v1")
+
+
+# ---------- meta / stan ----------
+
+
+def get_meta(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_meta(conn: sqlite3.Connection, values: dict[str, object]) -> None:
+    with conn:
+        conn.executemany(
+            "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [(k, str(v)) for k, v in values.items()],
+        )
+
+
+def ensure_currency(conn: sqlite3.Connection, requested: str | None) -> str:
+    """Baza ma jedną walutę, ustaloną przy pierwszym użyciu."""
+    stored = get_meta(conn, "currency")
+    if stored is None:
+        stored = (requested or "PLN").upper()
+        set_meta(conn, {"currency": stored})
+    elif requested and requested.upper() != stored:
+        raise CurrencyMismatch(f"baza jest w walucie {stored}, a podano {requested.upper()}")
+    return stored
+
+
+def bump_revision(conn: sqlite3.Connection) -> None:
+    """Zmienia się przy każdej zmianie transakcji — panel wie wtedy, że trzeba przeliczyć wykres."""
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('tx_rev', '1') "
+        "ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1"
+    )
+
+
+# ---------- przedmioty ----------
+
+_ITEM_SQL = """
+SELECT i.id, i.appid, i.market_hash_name AS name, i.added_at, i.status, i.last_ok_at, i.last_try_at,
+       i.next_try_at, i.fail_count, i.last_error, i.force_refresh,
+       p.lowest, p.median, p.volume, p.fetched_at
 FROM items i
 LEFT JOIN prices p ON p.id = (
     SELECT id FROM prices WHERE item_id = i.id ORDER BY fetched_at DESC, id DESC LIMIT 1
@@ -79,8 +316,18 @@ LEFT JOIN prices p ON p.id = (
 
 
 def list_items(conn: sqlite3.Connection) -> list[Item]:
-    rows = conn.execute(_LATEST_SQL + " ORDER BY i.market_hash_name COLLATE NOCASE").fetchall()
+    rows = conn.execute(_ITEM_SQL + " ORDER BY i.market_hash_name COLLATE NOCASE").fetchall()
     return [Item(**dict(r)) for r in rows]
+
+
+def get_item(conn: sqlite3.Connection, item_id: int) -> Item | None:
+    row = conn.execute(_ITEM_SQL + " WHERE i.id = ?", (item_id,)).fetchone()
+    return Item(**dict(row)) if row else None
+
+
+def get_item_by_name(conn: sqlite3.Connection, name: str, appid: int = 730) -> Item | None:
+    row = conn.execute(_ITEM_SQL + " WHERE i.appid = ? AND i.market_hash_name = ?", (appid, name)).fetchone()
+    return Item(**dict(row)) if row else None
 
 
 def find_item(conn: sqlite3.Connection, query: str, appid: int | None = None) -> Item:
@@ -97,53 +344,163 @@ def find_item(conn: sqlite3.Connection, query: str, appid: int | None = None) ->
     raise AmbiguousItem(partial)
 
 
-def add_item(conn: sqlite3.Connection, name: str, quantity: int, appid: int = 730) -> tuple[int, int]:
-    """Dodaje przedmiot albo zwiększa jego ilość. Zwraca (id, nowa ilość)."""
-    with conn:
-        conn.execute(
-            """INSERT INTO items (appid, market_hash_name, quantity, added_at) VALUES (?, ?, ?, ?)
-               ON CONFLICT (appid, market_hash_name) DO UPDATE SET quantity = quantity + excluded.quantity""",
-            (appid, name, quantity, now_utc()),
-        )
-    row = conn.execute(
-        "SELECT id, quantity FROM items WHERE appid = ? AND market_hash_name = ?", (appid, name)
-    ).fetchone()
-    return row["id"], row["quantity"]
-
-
-def set_quantity(conn: sqlite3.Connection, item_id: int, quantity: int) -> None:
-    with conn:
-        conn.execute("UPDATE items SET quantity = ? WHERE id = ?", (quantity, item_id))
+def ensure_item(conn: sqlite3.Connection, name: str, appid: int = 730, commit: bool = True) -> int:
+    """Zwraca id przedmiotu; dodaje go, jeśli go nie ma."""
+    conn.execute(
+        "INSERT INTO items (appid, market_hash_name, added_at) VALUES (?, ?, ?) "
+        "ON CONFLICT (appid, market_hash_name) DO NOTHING",
+        (appid, name, iso(now_utc())),
+    )
+    if commit:
+        conn.commit()
+    return conn.execute(
+        "SELECT id FROM items WHERE appid = ? AND market_hash_name = ?", (appid, name)
+    ).fetchone()["id"]
 
 
 def remove_item(conn: sqlite3.Connection, item_id: int) -> None:
     with conn:
         conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+        bump_revision(conn)
 
 
-def save_price(conn: sqlite3.Connection, item_id: int, currency: str, lowest, median, volume) -> None:
+def request_refresh(conn: sqlite3.Connection, item_id: int | None = None) -> None:
+    """Oznacza przedmiot (albo wszystkie), żeby worker pobrał cenę jak najszybciej."""
+    with conn:
+        if item_id is None:
+            conn.execute("UPDATE items SET force_refresh = 1, next_try_at = NULL")
+        else:
+            conn.execute("UPDATE items SET force_refresh = 1, next_try_at = NULL WHERE id = ?", (item_id,))
+
+
+# ---------- transakcje ----------
+
+
+def list_transactions(conn: sqlite3.Connection, item_id: int | None = None) -> list[Transaction]:
+    sql = "SELECT * FROM transactions"
+    args: tuple = ()
+    if item_id is not None:
+        sql += " WHERE item_id = ?"
+        args = (item_id,)
+    rows = conn.execute(sql + " ORDER BY date, id", args).fetchall()
+    return [Transaction(**dict(r)) for r in rows]
+
+
+def get_transaction(conn: sqlite3.Connection, tx_id: int) -> Transaction | None:
+    row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    return Transaction(**dict(row)) if row else None
+
+
+def add_transaction(
+    conn: sqlite3.Connection,
+    item_id: int,
+    kind: str,
+    quantity: int,
+    unit_price: int,
+    day: str | date,
+    note: str | None = None,
+    estimated: bool = False,
+    commit: bool = True,
+) -> int:
+    cur = conn.execute(
+        "INSERT INTO transactions (item_id, kind, quantity, unit_price, date, note, estimated, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (item_id, kind, quantity, unit_price, str(day), note or None, int(estimated), iso(now_utc())),
+    )
+    bump_revision(conn)
+    if commit:
+        conn.commit()
+    return cur.lastrowid
+
+
+def update_transaction(
+    conn: sqlite3.Connection, tx_id: int, kind: str, quantity: int, unit_price: int, day: str, note: str | None
+) -> None:
     with conn:
         conn.execute(
-            "INSERT INTO prices (item_id, fetched_at, currency, lowest, median, volume) VALUES (?, ?, ?, ?, ?, ?)",
-            (item_id, now_utc(), currency, lowest, median, volume),
+            "UPDATE transactions SET kind = ?, quantity = ?, unit_price = ?, date = ?, note = ?, estimated = 0 "
+            "WHERE id = ?",
+            (kind, quantity, unit_price, day, note or None, tx_id),
         )
+        bump_revision(conn)
 
 
-def items_due(conn: sqlite3.Connection, max_age_minutes: int, currency: str) -> list[Item]:
-    """Przedmioty bez ceny w danej walucie albo z ceną starszą niż max_age_minutes — najstarsze najpierw."""
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)
-    due = []
-    for item in list_items(conn):
-        if item.fetched_at is None or item.currency != currency:
-            due.append(item)
-        elif datetime.fromisoformat(item.fetched_at) < cutoff:
-            due.append(item)
-    return sorted(due, key=lambda i: i.fetched_at or "")
+def delete_transaction(conn: sqlite3.Connection, tx_id: int) -> None:
+    with conn:
+        conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+        bump_revision(conn)
 
 
-def price_history(conn: sqlite3.Connection, item_id: int, limit: int = 20) -> list[sqlite3.Row]:
+# ---------- ceny ----------
+
+
+def save_price(
+    conn: sqlite3.Connection, item_id: int, currency: str, lowest, median, volume,
+    when: datetime | None = None, tz: str = DEFAULT_TZ,
+) -> None:
+    when = when or now_utc()
+    conn.execute(
+        "INSERT INTO prices (item_id, fetched_at, day, currency, lowest, median, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (item_id, iso(when), local_day(when, tz), currency, lowest, median, volume),
+    )
+
+
+def price_history(conn: sqlite3.Connection, item_id: int, limit: int | None = None) -> list[sqlite3.Row]:
+    sql = "SELECT fetched_at, day, currency, lowest, median, volume FROM prices WHERE item_id = ? ORDER BY fetched_at DESC, id DESC"
+    args: tuple = (item_id,)
+    if limit:
+        sql += " LIMIT ?"
+        args += (limit,)
+    return conn.execute(sql, args).fetchall()
+
+
+def daily_closes(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Ostatnia cena każdego przedmiotu w każdym dniu."""
     return conn.execute(
-        "SELECT fetched_at, currency, lowest, median, volume FROM prices WHERE item_id = ? "
-        "ORDER BY fetched_at DESC, id DESC LIMIT ?",
-        (item_id, limit),
+        "SELECT item_id, day, lowest, median FROM prices WHERE id IN "
+        "(SELECT MAX(id) FROM prices GROUP BY item_id, day) ORDER BY day"
     ).fetchall()
+
+
+# ---------- log pobrań ----------
+
+
+def log_fetch(conn: sqlite3.Connection, when: datetime, item_id: int | None, outcome: str, detail: str | None = None) -> None:
+    conn.execute(
+        "INSERT INTO fetch_log (ts, item_id, outcome, detail) VALUES (?, ?, ?, ?)",
+        (iso(when), item_id, outcome, detail),
+    )
+
+
+def recent_log(conn: sqlite3.Connection, limit: int = 50) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT l.ts, l.outcome, l.detail, l.item_id, i.market_hash_name AS name FROM fetch_log l "
+        "LEFT JOIN items i ON i.id = l.item_id ORDER BY l.id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+
+
+def log_counts_since(conn: sqlite3.Connection, since: datetime) -> dict[str, int]:
+    rows = conn.execute(
+        "SELECT outcome, COUNT(*) AS n FROM fetch_log WHERE ts >= ? GROUP BY outcome", (iso(since),)
+    ).fetchall()
+    return {r["outcome"]: r["n"] for r in rows}
+
+
+def prune_log(conn: sqlite3.Connection, older_than: datetime) -> None:
+    with conn:
+        conn.execute("DELETE FROM fetch_log WHERE ts < ?", (iso(older_than),))
+
+
+# ---------- kopia zapasowa ----------
+
+
+def backup(conn: sqlite3.Connection, target: str | Path) -> Path:
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dest = sqlite3.connect(target)
+    try:
+        conn.backup(dest)
+    finally:
+        dest.close()
+    return target

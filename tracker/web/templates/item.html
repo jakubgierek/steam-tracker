@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block title %}{{ item.name }} · Steam Tracker{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/">← Portfel</a></p>
+<div class="item-head">
+  <h1>{{ item.name }}</h1>
+  <div class="item-actions">
+    <a class="btn btn-ghost" href="{{ listing_url(item) }}" target="_blank" rel="noopener noreferrer">Na rynku Steam ↗</a>
+    <form method="post" action="/item/{{ item.id }}/refresh"><button class="btn btn-ghost" type="submit">Pobierz cenę teraz</button></form>
+  </div>
+</div>
+
+{% if item.status == 'not_found' %}
+<p class="alert">Steam nie zna przedmiotu o tej nazwie. Sprawdź pisownię (po angielsku, ze stanem w nawiasie) — najlepiej usuń go i dodaj ponownie, wklejając link z rynku.</p>
+{% elif item.fail_count %}
+<p class="alert">Ostatnie pobranie się nie udało ({{ item.last_error }}). Kolejna próba {{ item.next_try_at | ago }}.</p>
+{% endif %}
+
+<section class="tiles" aria-label="Podsumowanie przedmiotu">
+  <div class="tile">
+    <div class="tile-label">Ilość</div>
+    <div class="tile-value">{{ pos.qty }}</div>
+    <div class="tile-sub">kupiono {{ pos.holding.bought }} · sprzedano {{ pos.holding.sold }}</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Śr. cena zakupu</div>
+    <div class="tile-value">{{ pos.avg_cost | zl }}</div>
+    <div class="tile-sub">koszt: {{ pos.cost | zl }}</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Cena teraz</div>
+    <div class="tile-value">{{ pos.price | zl }}</div>
+    <div class="tile-sub">{% if pos.price_source == 'lowest' %}najniższa oferta (brak mediany){% else %}najniższa oferta: {{ item.lowest | zl }}{% endif %}</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Wartość</div>
+    <div class="tile-value">{{ pos.value | zl }}</div>
+    <div class="tile-sub">{% if item.fetched_at %}cena {{ item.fetched_at | ago }}{% else %}czeka na pierwszą cenę{% endif %}{% if item.volume is not none %} · {{ item.volume }} sprzedaży/24 h{% endif %}</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Zysk / strata</div>
+    <div class="tile-value {{ pos.unrealized | sign }}">{{ pos.unrealized | zl_signed }}</div>
+    <div class="tile-sub {{ pos.unrealized_pct | sign }}">{{ pos.unrealized_pct | pct }}{% if pos.realized %} · zrealizowany <span class="{{ pos.realized | sign }}">{{ pos.realized | zl_signed }}</span>{% endif %}</div>
+  </div>
+</section>
+
+<section class="card" aria-labelledby="price-title">
+  <div class="card-head">
+    <h2 id="price-title">Cena w czasie</h2>
+    <div class="range" role="group" aria-label="Zakres wykresu">
+      <button type="button" data-days="30">1 mies.</button>
+      <button type="button" data-days="90">3 mies.</button>
+      <button type="button" data-days="365">1 rok</button>
+      <button type="button" data-days="0" aria-pressed="true">Całość</button>
+    </div>
+  </div>
+  {% if prices %}
+  <div class="legend" aria-hidden="true">
+    <span><i class="key key-value"></i>Mediana transakcji</span>
+    <span><i class="key key-lowest"></i>Najniższa oferta</span>
+    {% if pos.avg_cost %}<span><i class="key key-invested"></i>Twoja śr. cena zakupu</span>{% endif %}
+  </div>
+  <div id="price-chart" class="chart" role="img" aria-label="Wykres ceny przedmiotu w czasie"></div>
+  <details class="table-view">
+    <summary>Historia cen w tabeli</summary>
+    <div class="table-scroll"><table class="data"><thead><tr><th>Pobrano</th><th class="num">Mediana</th><th class="num">Najniższa</th><th class="num">Sprzedaż</th></tr></thead><tbody id="price-table"></tbody></table></div>
+  </details>
+  <script type="application/json" id="price-data">{{ {"prices": prices, "avg": pos.avg_cost} | tojson }}</script>
+  {% else %}
+  <p class="empty">Jeszcze bez cen — worker pobierze je przy najbliższym zapytaniu.</p>
+  {% endif %}
+</section>
+
+<div class="two-col">
+  <section class="card" aria-labelledby="tx-title">
+    <h2 id="tx-title">Transakcje</h2>
+    {% if txs %}
+    <div class="table-scroll">
+      <table class="data">
+        <thead><tr><th>Data</th><th>Rodzaj</th><th class="num">Ilość</th><th class="num">Cena/szt.</th><th class="num">Razem</th><th><span class="sr-only">Akcje</span></th></tr></thead>
+        <tbody>
+        {% for t in txs %}
+          <tr>
+            <td>{{ t.date | pl_date }}</td>
+            <td>{{ 'kupno' if t.kind == 'buy' else 'sprzedaż' }}{% if t.estimated %} <span class="badge badge-warn">≈ szacunkowa</span>{% endif %}{% if t.note %}<div class="muted small">{{ t.note }}</div>{% endif %}</td>
+            <td class="num">{{ t.quantity }}</td>
+            <td class="num">{{ t.unit_price | zl }}</td>
+            <td class="num">{{ (t.unit_price * t.quantity) | zl }}</td>
+            <td class="row-actions">
+              <a href="/tx/{{ t.id }}/edit">edytuj</a>
+              <form method="post" action="/tx/{{ t.id }}/delete" data-confirm="Usunąć tę transakcję?"><button type="submit" class="link-danger">usuń</button></form>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="empty">Brak transakcji — przedmiot jest tylko obserwowany.</p>
+    {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="newtx-title">
+    <h2 id="newtx-title">Nowa transakcja</h2>
+    {% if error %}<p class="alert" role="alert">{{ error }}</p>{% endif %}
+    <form method="post" action="/item/{{ item.id }}/tx" class="form">
+      <fieldset class="seg">
+        <legend class="sr-only">Rodzaj</legend>
+        <label><input type="radio" name="kind" value="buy" {% if form.kind != 'sell' %}checked{% endif %}> Kupno</label>
+        <label><input type="radio" name="kind" value="sell" {% if form.kind == 'sell' %}checked{% endif %} {% if not pos.qty %}disabled{% endif %}> Sprzedaż</label>
+      </fieldset>
+      <div class="row">
+        <label>Ilość<input name="quantity" inputmode="numeric" required value="{{ form.quantity or '' }}" autocomplete="off"></label>
+        <label>Cena za sztukę ({{ symbol }})<input name="price" inputmode="decimal" required value="{{ form.price or '' }}" placeholder="np. 52,10" autocomplete="off"></label>
+      </div>
+      <div class="row">
+        <label>Data<input name="date" type="date" value="{{ form.date or today }}" max="{{ today }}"></label>
+        <label>Notatka<input name="note" value="{{ form.note or '' }}" maxlength="200" autocomplete="off"></label>
+      </div>
+      <p class="muted small">Przy sprzedaży wpisz kwotę, którą dostałeś za sztukę (po prowizji Steama).</p>
+      <button class="btn" type="submit">Zapisz</button>
+    </form>
+  </section>
+</div>
+
+<section class="danger-zone">
+  <form method="post" action="/item/{{ item.id }}/delete" data-confirm="Usunąć „{{ item.name }}” razem z transakcjami i historią cen? Tego nie da się cofnąć.">
+    <button type="submit" class="link-danger">Usuń przedmiot</button>
+  </form>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/chart.js?v={{ version }}"></script>
+<script src="/static/app.js?v={{ version }}"></script>
+<script>StPanel.itemChart({ symbol: {{ symbol | tojson }} });</script>
+{% endblock %}

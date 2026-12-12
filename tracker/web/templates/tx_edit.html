@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Edycja transakcji · Steam Tracker{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/item/{{ item.id }}">← {{ item.name }}</a></p>
+<section class="card narrow">
+  <h1>Edycja transakcji</h1>
+  <p class="muted">{{ item.name }}</p>
+  {% if tx.estimated %}<p class="note">Ta cena jest szacunkowa (z pierwszej pobranej ceny). Wpisz, ile naprawdę zapłaciłeś za sztukę.</p>{% endif %}
+  {% if error %}<p class="alert" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="/tx/{{ tx.id }}/edit" class="form">
+    <fieldset class="seg">
+      <legend class="sr-only">Rodzaj</legend>
+      <label><input type="radio" name="kind" value="buy" {% if form.kind != 'sell' %}checked{% endif %}> Kupno</label>
+      <label><input type="radio" name="kind" value="sell" {% if form.kind == 'sell' %}checked{% endif %}> Sprzedaż</label>
+    </fieldset>
+    <div class="row">
+      <label>Ilość<input name="quantity" inputmode="numeric" required value="{{ form.quantity }}" autocomplete="off"></label>
+      <label>Cena za sztukę ({{ symbol }})<input name="price" inputmode="decimal" required value="{{ form.price }}" autocomplete="off"></label>
+    </div>
+    <div class="row">
+      <label>Data<input name="date" type="date" value="{{ form.date }}" max="{{ today }}"></label>
+      <label>Notatka<input name="note" value="{{ form.note }}" maxlength="200" autocomplete="off"></label>
+    </div>
+    <div class="form-actions">
+      <button class="btn" type="submit">Zapisz</button>
+      <a class="btn btn-ghost" href="/item/{{ item.id }}">Anuluj</a>
+    </div>
+  </form>
+</section>
+{% endblock %}

@@ -1,3 +1,3 @@
-"""Tracker cen przedmiotów ze Steam Community Market."""
+"""Steam Tracker — prywatny tracker wartości przedmiotów ze Steam Community Market."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

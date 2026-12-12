@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Dodaj · Steam Tracker{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Dodaj przedmiot</h1>
+  {% if error %}<p class="alert" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="/add" class="form">
+    <label>Nazwa z rynku Steam albo link
+      <input name="name" required value="{{ form.name or '' }}" autocomplete="off" autofocus
+             placeholder="AK-47 | Redline (Field-Tested)">
+    </label>
+    <p class="muted small">Najpewniej: otwórz przedmiot na rynku Steam i wklej link z paska adresu. Nazwa musi być po angielsku, ze stanem w nawiasie (np. <code>StatTrak™ M4A1-S | Hyper Beast (Minimal Wear)</code>).</p>
+    <div class="row">
+      <label>Ilość<input name="quantity" inputmode="numeric" value="{{ form.quantity or '' }}" autocomplete="off"></label>
+      <label>Cena za sztukę ({{ symbol }})<input name="price" inputmode="decimal" value="{{ form.price or '' }}" placeholder="np. 52,10" autocomplete="off"></label>
+    </div>
+    <div class="row">
+      <label>Data zakupu<input name="date" type="date" value="{{ form.date or today }}" max="{{ today }}"></label>
+      <label>Notatka<input name="note" value="{{ form.note or '' }}" maxlength="200" autocomplete="off"></label>
+    </div>
+    <label class="check"><input type="checkbox" name="watch" value="1" {% if form.watch %}checked{% endif %}> Tylko obserwuj cenę (bez zakupu)</label>
+    <p class="muted small">Ten sam przedmiot kupiony kilka razy? Dodaj go znowu — każdy zakup zapisuje się osobno, a średnia cena liczy się sama. Cenę z rynku pobierze worker w ciągu kilku minut.</p>
+    <button class="btn" type="submit">Dodaj</button>
+  </form>
+</section>
+{% endblock %}

@@ -1,24 +1,26 @@
-"""Tracker cen Steam — obsługa z terminala.
+"""Steam Tracker — obsługa z terminala.
 
-    python -m tracker add "AK-47 | Redline (Field-Tested)" 2
-    python -m tracker update
+    python -m tracker buy "AK-47 | Redline (Field-Tested)" 2 52,10 --date 2026-11-03
+    python -m tracker sell redline 1 60,00
     python -m tracker show
+    python -m tracker worker          # pobieranie cen bez przerwy (na serwerze)
+    python -m tracker web             # panel www
 """
 
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
-from datetime import datetime
 from pathlib import Path
 
-from . import db
+from . import db, importer, portfolio
 from .money import format_money
-from .steam import RateLimited, SteamError, SteamMarket
+from .steam import SteamMarket
+from .worker import Worker, WorkerConfig, status
 
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "data" / "tracker.db"
-DEFAULT_CURRENCY = os.environ.get("STEAM_TRACKER_CURRENCY", "PLN").upper()
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -26,8 +28,12 @@ EXIT_RATE_LIMITED = 2
 
 NAME_HINT = (
     "  Nazwa musi być dokładnie taka jak na rynku Steam po angielsku, razem ze stanem w nawiasie,\n"
-    '  np. "AK-47 | Redline (Field-Tested)", "StatTrak™ M4A1-S | Hyper Beast (Minimal Wear)".'
+    '  np. "AK-47 | Redline (Field-Tested)". Można też wkleić link do przedmiotu na rynku.'
 )
+
+
+def env(name: str, default: str) -> str:
+    return os.environ.get(f"STEAM_TRACKER_{name}", default)
 
 
 # ---------- wyświetlanie ----------
@@ -37,245 +43,365 @@ def _short(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def _local_time(iso: str | None) -> str:
-    if not iso:
+def _signed(cents: int | None, currency: str) -> str:
+    if cents is None:
         return "—"
-    return datetime.fromisoformat(iso).astimezone().strftime("%d.%m %H:%M")
+    return ("+" if cents > 0 else "") + format_money(cents, currency)
 
 
-def _value(item: db.Item, use_median: bool = False) -> int | None:
-    unit = item.median if use_median else (item.lowest if item.lowest is not None else item.median)
-    return None if unit is None else unit * item.quantity
+def _pct(x: float | None) -> str:
+    return "—" if x is None else f"{x * 100:+.1f}%".replace(".", ",")
 
 
-def print_table(items: list[db.Item], currency: str) -> None:
-    if not items:
-        print('Lista jest pusta. Dodaj przedmiot: python -m tracker add "AK-47 | Redline (Field-Tested)" 1')
+def _local(iso_text: str | None, tz: str) -> str:
+    if not iso_text:
+        return "—"
+    from zoneinfo import ZoneInfo
+
+    return db.from_iso(iso_text).astimezone(ZoneInfo(tz)).strftime("%d.%m %H:%M")
+
+
+def print_positions(conn, currency: str, tz: str, show_all: bool) -> None:
+    items = portfolio.positions(conn)
+    shown = [p for p in items if show_all or p.qty > 0 or p.watch_only]
+    if not shown:
+        print('Brak przedmiotów. Dodaj zakup: python -m tracker buy "AK-47 | Redline (Field-Tested)" 1 52,10')
         return
-
-    name_w = min(48, max(len("Przedmiot"), *(len(i.name) for i in items)))
-    header = (
-        f"{'Przedmiot':<{name_w}}  {'Ilość':>5}  {'Najniższa':>12}  {'Mediana':>12}  "
-        f"{'Wartość':>14}  {'Sprzedaż':>8}  {'Pobrano':>11}"
-    )
+    shown.sort(key=lambda p: -(p.value or 0))
+    name_w = min(46, max(len("Przedmiot"), *(len(p.item.name) for p in shown)))
+    header = (f"{'Przedmiot':<{name_w}}  {'Ilość':>5}  {'Śr. zakup':>11}  {'Mediana':>11}  "
+              f"{'Wartość':>13}  {'Zysk/strata':>13}  {'%':>7}  {'Cena z':>11}")
     print(header)
     print("─" * len(header))
-
-    total = 0
-    total_median = 0
-    missing = 0
-    for item in items:
-        value = _value(item)
-        value_median = _value(item, use_median=True)
-        total += value or 0
-        total_median += value_median or 0
-        missing += value is None
+    for p in shown:
+        flag = " *" if p.estimated else ("  (obserwowany)" if p.watch_only else "")
+        if p.item.status == "not_found":
+            flag += "  ! nie ma na Steamie"
         print(
-            f"{_short(item.name, name_w):<{name_w}}  {item.quantity:>5}  "
-            f"{format_money(item.lowest, item.currency or currency):>12}  "
-            f"{format_money(item.median, item.currency or currency):>12}  "
-            f"{format_money(value, item.currency or currency):>14}  "
-            f"{(item.volume if item.volume is not None else '—'):>8}  "
-            f"{_local_time(item.fetched_at):>11}"
+            f"{_short(p.item.name, name_w):<{name_w}}  {p.qty:>5}  {format_money(p.avg_cost, currency):>11}  "
+            f"{format_money(p.price, currency):>11}  {format_money(p.value, currency):>13}  "
+            f"{_signed(p.unrealized, currency):>13}  {_pct(p.unrealized_pct):>7}  "
+            f"{_local(p.item.fetched_at, tz):>11}{flag}"
         )
-
+    s = portfolio.summarize(items)
     print("─" * len(header))
-    print(f"{'RAZEM (wg najniższej oferty)':<{name_w + 37}}  {format_money(total, currency):>14}")
-    print(f"{'RAZEM (wg mediany transakcji)':<{name_w + 37}}  {format_money(total_median, currency):>14}")
-    if missing:
-        print(f"\nUwaga: {missing} przedm. bez ceny — uruchom: python -m tracker update")
+    print(f"Wartość (mediana):     {format_money(s.value, currency)}")
+    print(f"Zainwestowano:         {format_money(s.invested, currency)}")
+    print(f"Zysk/strata:           {_signed(s.unrealized, currency)}  ({_pct(s.unrealized_pct)})")
+    if s.realized:
+        print(f"Zrealizowany:          {_signed(s.realized, currency)}")
+    if s.unpriced:
+        print(f"Bez ceny (liczone po koszcie): {s.unpriced}")
+    if s.estimated:
+        print("* cena zakupu szacunkowa (z etapu 1) — popraw ją w panelu albo: python -m tracker tx")
 
 
 # ---------- komendy ----------
 
 
-def cmd_add(args, conn, market_factory) -> int:
-    name = args.name.strip()
-    if args.quantity < 1:
-        print("Ilość musi być większa od zera.")
-        return EXIT_ERROR
-
-    result = None
-    if not args.no_check:
-        print(f"Sprawdzam na Steam: {name} ...")
-        try:
-            result = market_factory().price(name, args.appid)
-        except RateLimited:
-            print("Steam chwilowo blokuje zapytania (429) — dodaję bez sprawdzania nazwy.")
-        except SteamError as err:
-            print(f"Nie udało się sprawdzić ({err}) — dodaję bez sprawdzania nazwy.")
-        else:
-            if not result.found:
-                print(f"Steam nie zna przedmiotu: {name}\n{NAME_HINT}")
-                print("  Jeśli na pewno jest dobra, dodaj z --no-check.")
-                return EXIT_ERROR
-
-    item_id, quantity = db.add_item(conn, name, args.quantity, args.appid)
-    if result is not None and result.found:
-        db.save_price(conn, item_id, args.currency, result.lowest, result.median, result.volume)
-        print(f"Dodano: {name} — masz {quantity} szt., najniższa oferta {format_money(result.lowest, args.currency)}")
-    else:
-        print(f"Dodano: {name} — masz {quantity} szt.")
-    return EXIT_OK
-
-
-def _find(conn, query: str):
+def cmd_buy_sell(args, conn, currency: str, tz: str) -> int:
     try:
-        return db.find_item(conn, query)
-    except db.ItemNotFound:
-        print(f"Nie ma na liście: {query}")
-    except db.AmbiguousItem as err:
-        print(f"Pasuje kilka przedmiotów — podaj dokładniejszą nazwę:")
-        for match in err.matches:
-            print(f"  - {match.name}")
-    return None
-
-
-def cmd_set(args, conn, market_factory) -> int:
-    item = _find(conn, args.name)
-    if item is None:
+        appid, name = importer.parse_name(args.name, args.appid)
+        qty = importer.parse_quantity(args.quantity)
+        price = importer.parse_amount(args.price)
+        day = importer.parse_day(args.date or "", db.today(tz))
+    except importer.InputError as err:
+        print(f"Błąd: {err}", file=sys.stderr)
         return EXIT_ERROR
-    if args.quantity <= 0:
-        db.remove_item(conn, item.id)
-        print(f"Usunięto: {item.name}")
-    else:
-        db.set_quantity(conn, item.id, args.quantity)
-        print(f"{item.name}: ilość ustawiona na {args.quantity}")
+
+    if args.command == "sell":
+        try:
+            item = db.find_item(conn, name)
+        except db.ItemNotFound:
+            print(f"Nie masz przedmiotu „{name}”.", file=sys.stderr)
+            return EXIT_ERROR
+        except db.AmbiguousItem as err:
+            print("Pasuje kilka przedmiotów — podaj dokładniej:\n  " + "\n  ".join(m.name for m in err.matches),
+                  file=sys.stderr)
+            return EXIT_ERROR
+        txs = [(t.date, t.kind, t.quantity, t.id) for t in db.list_transactions(conn, item.id)]
+        if portfolio.oversold(txs + [(day, "sell", qty, 10**9)]):
+            print("Błąd: sprzedajesz więcej sztuk, niż masz.", file=sys.stderr)
+            return EXIT_ERROR
+        db.add_transaction(conn, item.id, "sell", qty, price, day, note=args.note)
+        print(f"Sprzedaż: {item.name} × {qty} po {format_money(price, currency)} ({day})")
+        return EXIT_OK
+
+    item_id = db.ensure_item(conn, name, appid)
+    db.add_transaction(conn, item_id, "buy", qty, price, day, note=args.note)
+    print(f"Zakup: {name} × {qty} po {format_money(price, currency)} ({day})")
+    print("Cenę z rynku pobierze worker (albo teraz: python -m tracker update).")
     return EXIT_OK
 
 
-def cmd_remove(args, conn, market_factory) -> int:
-    item = _find(conn, args.name)
-    if item is None:
+def cmd_watch(args, conn, *_):
+    try:
+        appid, name = importer.parse_name(args.name, args.appid)
+    except importer.InputError as err:
+        print(f"Błąd: {err}", file=sys.stderr)
+        return EXIT_ERROR
+    db.ensure_item(conn, name, appid)
+    print(f"Obserwowany: {name}")
+    return EXIT_OK
+
+
+def cmd_remove(args, conn, *_):
+    try:
+        item = db.find_item(conn, args.name)
+    except db.ItemNotFound:
+        print(f"Nie ma przedmiotu „{args.name}”.", file=sys.stderr)
+        return EXIT_ERROR
+    except db.AmbiguousItem as err:
+        print("Pasuje kilka przedmiotów:\n  " + "\n  ".join(m.name for m in err.matches), file=sys.stderr)
+        return EXIT_ERROR
+    if not args.yes:
+        print(f"To usunie „{item.name}” razem z transakcjami i historią cen. Dodaj --yes, żeby potwierdzić.")
         return EXIT_ERROR
     db.remove_item(conn, item.id)
-    print(f"Usunięto: {item.name} (razem z historią cen)")
+    print(f"Usunięto: {item.name}")
     return EXIT_OK
 
 
-def cmd_update(args, conn, market_factory) -> int:
-    items = db.list_items(conn) if args.force else db.items_due(conn, args.max_age, args.currency)
-    if not items:
-        print(f"Wszystkie ceny są świeże (młodsze niż {args.max_age} min). Wymuś odświeżenie: --force")
-        print_table(db.list_items(conn), args.currency)
-        return EXIT_OK
-
-    market = market_factory()
-    eta = round(len(items) * (market.delay + market.jitter / 2))
-    print(f"Pobieram ceny {len(items)} przedm. (ok. {eta} s)...\n")
-
-    exit_code = EXIT_OK
-    for n, item in enumerate(items, 1):
-        prefix = f"[{n}/{len(items)}] {_short(item.name, 50)}"
+def cmd_tx(args, conn, currency: str, tz: str) -> int:
+    """Lista transakcji (opcjonalnie jednego przedmiotu)."""
+    item_id = None
+    if args.name:
         try:
-            result = market.price(item.name, item.appid)
-        except RateLimited:
-            print(f"{prefix}: Steam blokuje zapytania (429).")
-            print("Przerywam, żeby nie przedłużać blokady. Reszta pobierze się przy następnym uruchomieniu — najlepiej za kilka godzin.")
-            exit_code = EXIT_RATE_LIMITED
-            break
-        except SteamError as err:
-            print(f"{prefix}: błąd — {err}")
-            exit_code = EXIT_ERROR
-            continue
-
-        if not result.found:
-            print(f"{prefix}: Steam nie zna tej nazwy (popraw ją: python -m tracker remove ... i add ...)")
-            exit_code = EXIT_ERROR
-            continue
-
-        db.save_price(conn, item.id, args.currency, result.lowest, result.median, result.volume)
-        print(f"{prefix}: {format_money(result.lowest, args.currency)}")
-
-    print()
-    print_table(db.list_items(conn), args.currency)
-    return exit_code
-
-
-def cmd_show(args, conn, market_factory) -> int:
-    print_table(db.list_items(conn), args.currency)
+            item_id = db.find_item(conn, args.name).id
+        except (db.ItemNotFound, db.AmbiguousItem) as err:
+            print(f"Błąd: {err}", file=sys.stderr)
+            return EXIT_ERROR
+    names = {i.id: i.name for i in db.list_items(conn)}
+    for t in db.list_transactions(conn, item_id):
+        kind = "kupno   " if t.kind == "buy" else "sprzedaż"
+        mark = "  * szacunkowa" if t.estimated else ""
+        print(f"#{t.id:<5} {t.date}  {kind}  {t.quantity:>5} × {format_money(t.unit_price, currency):>11}  "
+              f"{names.get(t.item_id, '?')}{mark}")
     return EXIT_OK
 
 
-def cmd_history(args, conn, market_factory) -> int:
-    item = _find(conn, args.name)
-    if item is None:
+def cmd_history(args, conn, currency: str, tz: str) -> int:
+    try:
+        item = db.find_item(conn, args.name)
+    except db.ItemNotFound:
+        print(f"Nie ma przedmiotu „{args.name}”.", file=sys.stderr)
+        return EXIT_ERROR
+    except db.AmbiguousItem as err:
+        print("Pasuje kilka przedmiotów:\n  " + "\n  ".join(m.name for m in err.matches), file=sys.stderr)
         return EXIT_ERROR
     rows = db.price_history(conn, item.id, args.limit)
-    if not rows:
-        print(f"{item.name}: brak pobranych cen.")
-        return EXIT_OK
-    print(f"{item.name} — ostatnie {len(rows)} pomiarów\n")
-    print(f"{'Pobrano':<12}  {'Najniższa':>12}  {'Mediana':>12}  {'Sprzedaż':>8}")
+    print(item.name)
+    print(f"{'Pobrano':<12}  {'Najniższa':>11}  {'Mediana':>11}  {'Sprzedaż':>8}")
     for r in rows:
-        print(
-            f"{_local_time(r['fetched_at']):<12}  {format_money(r['lowest'], r['currency']):>12}  "
-            f"{format_money(r['median'], r['currency']):>12}  {(r['volume'] if r['volume'] is not None else '—'):>8}"
-        )
+        print(f"{_local(r['fetched_at'], tz):<12}  {format_money(r['lowest'], r['currency']):>11}  "
+              f"{format_money(r['median'], r['currency']):>11}  {r['volume'] if r['volume'] is not None else '—':>8}")
+    if not rows:
+        print("(jeszcze bez cen)")
     return EXIT_OK
 
 
-# ---------- parser ----------
+def cmd_import(args, conn, currency: str, tz: str) -> int:
+    text = Path(args.file).read_text(encoding="utf-8-sig")
+    rows, errors = importer.parse_csv(text, db.today(tz))
+    errors += importer.check_rows(conn, rows)
+    if errors:
+        print("Nic nie zaimportowano — popraw błędy:", file=sys.stderr)
+        for e in errors:
+            print(f"  {e}", file=sys.stderr)
+        return EXIT_ERROR
+    res = importer.apply_rows(conn, rows)
+    print(f"Zaimportowano: {res.transactions} transakcji, {res.new_items} nowych przedmiotów, "
+          f"{res.watch_only} obserwowanych.")
+    return EXIT_OK
+
+
+def _worker_config(args, tz: str) -> WorkerConfig:
+    return WorkerConfig(interval=args.interval, min_age_hours=args.min_age, tz=tz)
+
+
+def cmd_update(args, conn, currency: str, tz: str) -> int:
+    """Jednorazowe pobranie cen (np. lokalnie na Windowsie, bez stałego workera)."""
+    if args.force:
+        db.request_refresh(conn)
+    config = WorkerConfig(interval=args.delay, min_age_hours=args.max_age / 60, tz=tz)
+    market = SteamMarket(currency=currency, delay=0, jitter=0, retries=1)
+    worker = Worker(conn, market, config)
+    st = worker.state()
+    if st["paused_until"] > worker.clock():
+        left = int((st["paused_until"] - worker.clock()) // 60) + 1
+        print(f"Steam niedawno zablokował zapytania — poczekaj jeszcze ok. {left} min.", file=sys.stderr)
+        return EXIT_RATE_LIMITED
+
+    labels = {"ok": "ok", "not_found": "NIE MA NA STEAMIE", "error": "błąd", "ratelimited": "429 — przerywam"}
+    done = {"n": 0}
+
+    def report(pos, outcome):
+        done["n"] += 1
+        item = db.get_item(conn, pos.item.id)
+        extra = f"  mediana {format_money(item.median, currency)}" if outcome == "ok" else ""
+        if outcome == "error" and item.last_error:
+            extra = f"  ({item.last_error})"
+        print(f"  {_short(pos.item.name, 50):<50}  {labels[outcome]}{extra}")
+
+    code = worker.run_until_idle(report)
+    if done["n"] == 0:
+        print(f"Wszystkie ceny są aktualne (młodsze niż {args.max_age} min). Wymuś: --force")
+    if code == 2:
+        print("Steam: za dużo zapytań. Spróbuj za kilkanaście minut.", file=sys.stderr)
+        return EXIT_RATE_LIMITED
+    return EXIT_OK if code == 0 else EXIT_ERROR
+
+
+def cmd_worker(args, conn, currency: str, tz: str) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+    market = SteamMarket(currency=currency, delay=0, jitter=0, retries=0)
+    Worker(conn, market, _worker_config(args, tz)).run()
+    return EXIT_OK
+
+
+def cmd_web(args, conn, currency: str, tz: str) -> int:
+    conn.close()
+    import uvicorn
+
+    from .web.app import create_app
+
+    app = create_app(args.db, config=_worker_config(args, tz))
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", proxy_headers=True)
+    return EXIT_OK
+
+
+def cmd_status(args, conn, currency: str, tz: str) -> int:
+    from zoneinfo import ZoneInfo
+
+    st = status(conn, _worker_config(args, tz))
+    zone = ZoneInfo(tz)
+
+    def t(dt):
+        return dt.astimezone(zone).strftime("%d.%m %H:%M:%S") if dt else "—"
+
+    print(f"Worker:            {'działa' if st['alive'] else 'NIE DZIAŁA'} (ostatni sygnał {t(st['heartbeat'])})")
+    if st["paused"]:
+        print(f"Pauza do:          {t(st['paused_until'])}")
+    print(f"Tempo:             1 zapytanie co {st['interval']:.0f} s (~{st['per_day']} na dobę)")
+    print(f"Ostatnie zapytanie {t(st['last_request'])}")
+    print(f"Śledzone:          {st['tracked']}  (bez ceny: {st['never']}, cena starsza niż 24 h: {st['stale']}, "
+          f"z błędem: {len(st['errors'])})")
+    if st["avg_age_hours"] is not None:
+        print(f"Wiek cen:          średnio {st['avg_age_hours']:.1f} h, najstarsza {st['max_age_hours']:.1f} h")
+    print(f"Pełny obieg:       co ok. {st['cycle_hours']:.1f} h")
+    c = st["counts_24h"]
+    print(f"Ostatnie 24 h:     {st['requests_24h']} zapytań (ok {c.get('ok', 0)}, błędy {c.get('error', 0)}, "
+          f"429: {c.get('ratelimited', 0)})")
+    return EXIT_OK
+
+
+def cmd_backup(args, conn, *_):
+    target_dir = Path(args.dir) if args.dir else Path(args.db).resolve().parent / "backups"
+    day = db.today()
+    target = db.backup(conn, target_dir / f"tracker-{day}.db")
+    old = sorted(target_dir.glob("tracker-*.db"))[: -args.keep] if args.keep > 0 else []
+    for f in old:
+        f.unlink()
+    print(f"Kopia: {target}" + (f" (usunięto starsze: {len(old)})" if old else ""))
+    return EXIT_OK
+
+
+# ---------- argumenty ----------
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m tracker", description="Tracker cen przedmiotów ze Steam Community Market.")
-    parser.add_argument("--db", default=os.environ.get("STEAM_TRACKER_DB", str(DEFAULT_DB)), help="plik bazy SQLite")
-    parser.add_argument("--currency", default=DEFAULT_CURRENCY, help="waluta: PLN (domyślnie), EUR, USD, GBP, CHF")
-    parser.add_argument("--delay", type=float, default=4.0, help="odstęp między zapytaniami do Steama w sekundach (domyślnie 4)")
+    parser = argparse.ArgumentParser(prog="python -m tracker", description="Tracker wartości przedmiotów ze Steam Market")
+    parser.add_argument("--db", default=env("DB", str(DEFAULT_DB)), help="plik bazy (domyślnie data/tracker.db)")
+    parser.add_argument("--currency", default=os.environ.get("STEAM_TRACKER_CURRENCY"),
+                        help="waluta nowej bazy: PLN, EUR, USD… (domyślnie PLN)")
+    parser.add_argument("--tz", default=env("TZ", db.DEFAULT_TZ), help="strefa czasowa (domyślnie Europe/Warsaw)")
+    parser.add_argument("--interval", type=float, default=float(env("INTERVAL", "60")),
+                        help="worker: sekundy między zapytaniami (domyślnie 60)")
+    parser.add_argument("--min-age", type=float, default=float(env("MIN_AGE_HOURS", "12")),
+                        help="worker: przedmiot najczęściej co tyle godzin (domyślnie 12)")
     sub = parser.add_subparsers(dest="command")
 
-    p = sub.add_parser("add", help="dodaj przedmiot albo zwiększ jego ilość")
-    p.add_argument("name", help='dokładna nazwa z rynku Steam, w cudzysłowie')
-    p.add_argument("quantity", type=int, nargs="?", default=1, help="ile sztuk dodać (domyślnie 1)")
-    p.add_argument("--appid", type=int, default=730, help="ID gry (730 = Counter-Strike 2)")
-    p.add_argument("--no-check", action="store_true", help="nie sprawdzaj nazwy na Steamie")
-    p.set_defaults(func=cmd_add)
+    for name, help_text in (("buy", "dodaj zakup"), ("sell", "dodaj sprzedaż")):
+        p = sub.add_parser(name, help=help_text, aliases=["add"] if name == "buy" else [])
+        p.add_argument("name", help="nazwa z rynku Steam albo link (przy sprzedaży wystarczy fragment)")
+        p.add_argument("quantity", help="ilość sztuk")
+        p.add_argument("price", help="cena za sztukę, np. 52,10")
+        p.add_argument("--date", help="data RRRR-MM-DD albo DD.MM.RRRR (domyślnie dzisiaj)")
+        p.add_argument("--note", help="notatka")
+        p.add_argument("--appid", type=int, default=730, help="gra (730 = CS2, 440 = TF2, 570 = Dota 2)")
 
-    p = sub.add_parser("set", help="ustaw dokładną ilość (0 = usuń)")
+    p = sub.add_parser("watch", help="obserwuj cenę bez zakupu")
     p.add_argument("name")
-    p.add_argument("quantity", type=int)
-    p.set_defaults(func=cmd_set)
+    p.add_argument("--appid", type=int, default=730)
 
-    p = sub.add_parser("remove", help="usuń przedmiot z listy")
+    p = sub.add_parser("remove", help="usuń przedmiot z transakcjami i historią")
     p.add_argument("name")
-    p.set_defaults(func=cmd_remove)
+    p.add_argument("--yes", action="store_true", help="potwierdzenie")
 
-    p = sub.add_parser("update", help="pobierz aktualne ceny ze Steama")
-    p.add_argument("--max-age", type=int, default=60, help="pomiń ceny młodsze niż tyle minut (domyślnie 60)")
-    p.add_argument("--force", action="store_true", help="pobierz wszystko, nawet świeże ceny")
-    p.set_defaults(func=cmd_update)
+    p = sub.add_parser("show", help="tabela pozycji z zyskiem/stratą")
+    p.add_argument("--all", action="store_true", help="także sprzedane w całości")
 
-    p = sub.add_parser("show", help="pokaż listę z cenami i wartością")
-    p.set_defaults(func=cmd_show)
+    p = sub.add_parser("tx", help="lista transakcji")
+    p.add_argument("name", nargs="?")
 
-    p = sub.add_parser("history", help="historia cen jednego przedmiotu")
+    p = sub.add_parser("history", help="historia cen przedmiotu")
     p.add_argument("name")
     p.add_argument("--limit", type=int, default=20)
-    p.set_defaults(func=cmd_history)
 
+    p = sub.add_parser("import", help="import zakupów z pliku CSV")
+    p.add_argument("file")
+
+    p = sub.add_parser("update", help="jednorazowo pobierz ceny, które czekają")
+    p.add_argument("--force", action="store_true", help="pobierz wszystkie od nowa")
+    p.add_argument("--max-age", type=int, default=60, help="pomiń ceny młodsze niż tyle minut (domyślnie 60)")
+    p.add_argument("--delay", type=float, default=4.0, help="sekundy między zapytaniami (domyślnie 4)")
+
+    sub.add_parser("worker", help="pobieraj ceny bez przerwy (usługa na serwerze)")
+
+    p = sub.add_parser("web", help="panel www")
+    p.add_argument("--host", default=env("HOST", "127.0.0.1"))
+    p.add_argument("--port", type=int, default=int(env("PORT", "8080")))
+
+    sub.add_parser("status", help="stan workera")
+
+    p = sub.add_parser("backup", help="kopia zapasowa bazy")
+    p.add_argument("--dir", default=os.environ.get("STEAM_TRACKER_BACKUP_DIR"),
+                   help="folder na kopie (domyślnie backups/ obok bazy)")
+    p.add_argument("--keep", type=int, default=14, help="ile ostatnich kopii zostawić (domyślnie 14)")
     return parser
 
 
-def main(argv: list[str] | None = None, market_factory=None) -> int:
-    # polskie znaki i ™ w konsoli Windows
+COMMANDS = {
+    "buy": cmd_buy_sell, "add": cmd_buy_sell, "sell": cmd_buy_sell, "watch": cmd_watch, "remove": cmd_remove,
+    "tx": cmd_tx, "history": cmd_history, "import": cmd_import, "update": cmd_update, "worker": cmd_worker,
+    "web": cmd_web, "status": cmd_status, "backup": cmd_backup,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            stream.reconfigure(encoding="utf-8")
         except (AttributeError, ValueError):
             pass
 
     args = build_parser().parse_args(argv)
-    args.currency = args.currency.upper()
-    if args.command is None:
-        args.func = cmd_show
-
-    if market_factory is None:
-        def market_factory():
-            return SteamMarket(currency=args.currency, delay=args.delay)
-
-    conn = db.connect(args.db)
+    if args.command == "add":
+        args.command = "buy"
+    conn = db.connect(args.db, args.tz)
     try:
-        return args.func(args, conn, market_factory)
+        currency = db.ensure_currency(conn, args.currency)
+    except db.CurrencyMismatch as err:
+        print(f"Błąd: {err}", file=sys.stderr)
+        return EXIT_ERROR
+
+    try:
+        if args.command in (None, "show"):
+            print_positions(conn, currency, args.tz, getattr(args, "all", False))
+            return EXIT_OK
+        return COMMANDS[args.command](args, conn, currency, args.tz)
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except Exception:
+            pass

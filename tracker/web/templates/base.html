@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{% block title %}Steam Tracker{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css?v={{ version }}">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23257de0'/%3E%3Cpath d='M7 21l6-6 4 4 8-9' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">Steam Tracker</a>
+    <nav>
+      <a href="/" {% if request.url.path == '/' %}aria-current="page"{% endif %}>Portfel</a>
+      <a href="/add" {% if request.url.path == '/add' %}aria-current="page"{% endif %}>Dodaj</a>
+      <a href="/import" {% if request.url.path == '/import' %}aria-current="page"{% endif %}>Import</a>
+      <a href="/status" {% if request.url.path == '/status' %}aria-current="page"{% endif %}>Status</a>
+    </nav>
+    <a class="worker-pill {% if not worker.alive %}is-down{% elif worker.paused %}is-paused{% else %}is-ok{% endif %}" href="/status"
+       title="Stan workera pobierającego ceny">
+      <span class="dot" aria-hidden="true"></span>
+      {% if not worker.alive %}Worker nie działa
+      {% elif worker.paused %}Pauza do {{ worker.paused_until | dt('%H:%M') }}
+      {% else %}Pobieranie: co {{ worker.interval | round | int }} s{% endif %}
+    </a>
+  </header>
+
+  <main class="page">
+    {% if msg %}<p class="flash" role="status">{{ msg }}</p>{% endif %}
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="footer">
+    Ceny: Steam Community Market · wycena wg mediany transakcji (gdy jej brak — najniższa oferta) · v{{ version }}
+  </footer>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

@@ -1,2 +1,343 @@
-# steam-tracker
+# Steam Tracker
 
+Prywatny tracker inwestycji w przedmioty ze **Steam Community Market**. Zapisujesz swoje zakupy (ilość, cena, data), a program sam pobiera aktualne ceny ze Steama, liczy wartość kolekcji, zysk i stratę oraz rysuje wykres wartości w czasie.
+
+![Panel Steam Trackera (dane przykładowe)](docs/panel.png)
+
+## Co potrafi
+
+- **Panel www** z wykresem wartości kolekcji na tle zainwestowanej kwoty, zyskiem/stratą w zł i %, zmianą od wczoraj, zyskiem ze sprzedaży i tabelą wszystkich pozycji (sortowanie, wyszukiwarka). Działa też na telefonie, w jasnym i ciemnym motywie.
+- **Worker**, który pobiera ceny bez przerwy, równym tempem przez całą dobę. Każdy przedmiot dostaje nową cenę najczęściej co 12 h. Gdy pobranie się nie uda, ponawia je po kilkudziesięciu sekundach, a gdy Steam zablokuje zapytania, robi przerwę.
+- **Każdy zakup zapisuje się osobno**, więc dokupienie tego samego przedmiotu po innej cenie liczy się poprawnie (średnia cena zakupu). Sprzedaż daje zysk zrealizowany.
+- **Strona przedmiotu** z wykresem ceny, listą transakcji (edycja, usuwanie) i przyciskiem „Pobierz cenę teraz”.
+- **Import CSV**: setki zakupów naraz, np. z Excela.
+- **Komendy terminala** do wszystkiego, co jest w panelu.
+
+## Wymagania
+
+- **Python 3.10 lub nowszy** ([python.org](https://www.python.org/downloads/); na Windowsie zaznacz w instalatorze „Add python.exe to PATH”),
+- **git** (albo pobranie projektu jako ZIP z GitHuba),
+- do pracy 24/7: **serwer z Ubuntu 22.04 lub 24.04** z dostępem przez SSH i uprawnieniami `sudo` (np. darmowa maszyna w Oracle Cloud).
+
+---
+
+## Część 1. Uruchomienie na własnym komputerze
+
+Dobre na start i do sprawdzenia, jak to działa. Ceny pobierają się tylko wtedy, gdy komputer jest włączony.
+
+### 1. Pobierz projekt
+
+```bash
+git clone https://github.com/jakubgierek/steam-tracker.git
+cd steam-tracker
+```
+
+Bez gita: na GitHubie **Code → Download ZIP**, rozpakuj i otwórz terminal w tym folderze.
+
+### 2. Zainstaluj biblioteki
+
+**Windows (PowerShell):**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+Jeśli PowerShell nie pozwala uruchomić `Activate.ps1`, wpisz raz `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` i spróbuj ponownie.
+
+**Linux / macOS:**
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Przy każdym kolejnym otwarciu terminala aktywuj środowisko jeszcze raz (druga linijka).
+
+### 3. Uruchom panel
+
+```bash
+python -m tracker web
+```
+
+Otwórz w przeglądarce **http://127.0.0.1:8080**. Panel działa, dopóki ten terminal jest otwarty (Ctrl+C kończy).
+
+Waluta to domyślnie złotówki. Żeby śledzić ceny w innej walucie, przy **pierwszym** uruchomieniu dodaj np. `--currency EUR`: `python -m tracker --currency EUR web`. Później waluty bazy nie da się zmienić.
+
+### 4. Dodaj przedmioty
+
+W panelu kliknij **Dodaj** i wpisz:
+
+- **nazwę albo link**: najprościej otwórz przedmiot na [rynku Steam](https://steamcommunity.com/market/) i wklej link z paska adresu. Ręcznie wpisana nazwa musi być dokładnie taka jak na rynku, po angielsku, ze stanem w nawiasie, np. `AK-47 | Redline (Field-Tested)`;
+- **ilość**, **cenę za sztukę** i **datę zakupu**.
+
+Ten sam przedmiot kupiony kilka razy dodajesz po prostu ponownie. Zaznacz „Tylko obserwuj cenę”, żeby śledzić przedmiot, którego nie masz. Dużo zakupów naraz dodasz przez **Import** (format opisany niżej, w sekcji [Import CSV](#import-csv)).
+
+### 5. Pobierz ceny
+
+Otwórz **drugi terminal** w folderze projektu, aktywuj środowisko (krok 2) i uruchom:
+
+```bash
+python -m tracker worker
+```
+
+Worker pobiera ceny co 60 s i działa, dopóki go nie zamkniesz (Ctrl+C). Zamiast niego możesz też raz na jakiś czas pobrać wszystko, co czeka, i zakończyć:
+
+```bash
+python -m tracker update
+```
+
+Po pobraniu cen odśwież panel: pojawią się wartości, zysk/strata i wykres (punkt na wykresie przybywa raz dziennie).
+
+---
+
+## Część 2. Serwer z Ubuntu, żeby działało 24/7
+
+Tu worker i panel działają jako usługi systemowe: same startują po restarcie serwera i wstają po awarii. Panel nasłuchuje tylko na samym serwerze (`127.0.0.1`), więc **nie otwieraj żadnych portów** w zaporze ani w panelu dostawcy chmury.
+
+W przykładach `UŻYTKOWNIK` to Twój login na serwerze (na Oracle Cloud i wielu innych to `ubuntu`), a `ADRES_SERWERA` to jego publiczny adres IP.
+
+### 1. Połącz się z serwerem
+
+Z Windowsa (PowerShell) albo Linuksa/macOS:
+
+```bash
+ssh -i ścieżka/do/klucza UŻYTKOWNIK@ADRES_SERWERA
+```
+
+### 2. Pobierz projekt
+
+```bash
+sudo apt-get update && sudo apt-get install -y git
+git clone https://github.com/jakubgierek/steam-tracker.git
+cd steam-tracker
+```
+
+### 3. (Opcjonalnie) Przenieś bazę z komputera
+
+Jeśli wcześniej używałeś trackera na komputerze, skopiuj plik `data/tracker.db` na serwer **przed** instalacją. Najpierw na serwerze utwórz folder:
+
+```bash
+mkdir -p ~/steam-tracker/data
+```
+
+Potem w **nowym** terminalu na swoim komputerze, w folderze projektu:
+
+```bash
+scp -i ścieżka/do/klucza data/tracker.db UŻYTKOWNIK@ADRES_SERWERA:~/steam-tracker/data/
+```
+
+Można też użyć FileZilli albo WinSCP.
+
+### 4. Zainstaluj
+
+Na serwerze, w folderze `steam-tracker`:
+
+```bash
+bash deploy/install.sh
+```
+
+Skrypt:
+
+1. instaluje potrzebne pakiety (Python, venv, sqlite3),
+2. tworzy środowisko `.venv` i instaluje biblioteki,
+3. tworzy plik ustawień `/etc/steam-tracker.env`,
+4. instaluje i uruchamia usługi:
+
+| Usługa | Co robi |
+|---|---|
+| `steam-tracker-worker` | pobiera ceny bez przerwy |
+| `steam-tracker-web` | panel na `127.0.0.1:8080` |
+| `steam-tracker-backup.timer` | codziennie o 4:17 kopia bazy do `data/backups/` (zostaje 14 ostatnich) |
+
+Na końcu powinien wypisać „Gotowe. Panel działa…”.
+
+### 5. Sprawdź, czy działa
+
+```bash
+.venv/bin/python -m tracker status          # stan pobierania
+journalctl -u steam-tracker-worker -f       # logi workera na żywo (Ctrl+C wychodzi z podglądu)
+```
+
+### 6. Otwórz panel
+
+Najprostszy i bezpieczny sposób to **tunel SSH**. Na swoim komputerze, w nowym terminalu:
+
+```bash
+ssh -i ścieżka/do/klucza -L 8080:127.0.0.1:8080 UŻYTKOWNIK@ADRES_SERWERA
+```
+
+Dopóki to okno jest otwarte, panel jest pod **http://localhost:8080** w przeglądarce na Twoim komputerze.
+
+**Dostęp z telefonu / spoza domu.** Panel **nie ma własnego logowania**, więc nie wystawiaj portu 8080 do internetu. Użyj rozwiązania, które dodaje logowanie przed panelem, np. **Cloudflare Tunnel + Cloudflare Access** (własna domena, logowanie mailem) albo prywatnej sieci typu **Tailscale**.
+
+### 7. Dodaj przedmioty
+
+Tak samo jak w części 1 (krok 4), tylko w panelu otwartym przez tunel. Worker na serwerze zajmie się resztą.
+
+---
+
+## Obsługa serwera
+
+**Zmiana ustawień** (tempo pobierania, port…):
+
+```bash
+sudo nano /etc/steam-tracker.env
+sudo systemctl restart steam-tracker-worker steam-tracker-web
+```
+
+**Aktualizacja do nowej wersji:**
+
+```bash
+cd ~/steam-tracker
+git pull
+bash deploy/install.sh
+```
+
+Baza jest automatycznie dostosowywana do nowej wersji. Przed przebudową starszej bazy powstaje jej kopia (`data/tracker.db.v1-backup`).
+
+**Przywrócenie kopii zapasowej:**
+
+```bash
+sudo systemctl stop steam-tracker-worker steam-tracker-web
+cp data/backups/tracker-RRRR-MM-DD.db data/tracker.db
+rm -f data/tracker.db-wal data/tracker.db-shm
+sudo systemctl start steam-tracker-worker steam-tracker-web
+```
+
+Kopie leżą na tym samym dysku co baza. Warto co jakiś czas ściągnąć jedną na komputer (`scp` albo FileZilla).
+
+**Odinstalowanie:**
+
+```bash
+sudo systemctl disable --now steam-tracker-worker steam-tracker-web steam-tracker-backup.timer
+sudo rm /etc/systemd/system/steam-tracker-* /etc/steam-tracker.env
+sudo systemctl daemon-reload
+rm -rf ~/steam-tracker        # usuwa też bazę — najpierw zrób kopię, jeśli jej potrzebujesz
+```
+
+---
+
+## Jak liczy
+
+| | |
+|---|---|
+| **Wycena** | mediana ostatnich transakcji na Steamie; gdy jej nie ma — najniższa oferta |
+| **Zainwestowano** | koszt sztuk, które nadal masz (średnia cena zakupu × ilość) |
+| **Zysk / strata** | wartość − zainwestowano |
+| **Zrealizowany** | przy sprzedaży: (cena sprzedaży − średnia cena zakupu) × sprzedane sztuki |
+| **Brak ceny** | przedmiot przed pierwszym pobraniem liczony jest po cenie zakupu (zysk 0), żeby wykres nie skakał |
+
+Przy sprzedaży wpisuj kwotę, którą faktycznie dostałeś za sztukę (po prowizji Steama). Kwoty są przechowywane w groszach (liczby całkowite), więc nie ma błędów zaokrągleń.
+
+## Pobieranie cen i limity Steama
+
+Steam nie ma oficjalnego API do cen z rynku. Tracker korzysta z endpointu `market/priceoverview`, którego używa sama strona rynku. Steam nie publikuje limitów, ale blokuje adresy IP, które pytają za często (odpowiedź **429**). Dlatego worker:
+
+- wysyła **jedno zapytanie co 60 s** (1440 na dobę), równo przez całą dobę;
+- odpytuje dany przedmiot **najwyżej co 12 h** (maksymalnie 2× dziennie);
+- ustala kolejkę tak: „Pobierz cenę teraz” → ponowienia po błędzie → nowe przedmioty bez ceny → najdłużej nieaktualne. Droższe pozycje mają pierwszeństwo (waga rośnie logarytmicznie z wartością), ale tanie też dostają swoją kolej;
+- po **błędzie** sieci albo Steama ponawia ten przedmiot po 30 s, 1 min, 2 min, 5 min… (najrzadziej co 1 h). Kilka błędów z rzędu = krótka pauza całego workera;
+- po **429** robi pauzę 15 min, potem 30 min, 1 h… (maks. 6 h) i zwalnia tempo ×1,5. Pytanie w trakcie blokady tylko ją przedłuża. Normalne tempo wraca po dobie bez blokady;
+- trzyma stan (pauzy, tempo, ostatnie zapytanie) w bazie, więc restart nie zaczyna od nowa i nie pyta Steama w trakcie blokady.
+
+Jak często odświeżane są ceny przy domyślnym tempie:
+
+| Liczba śledzonych przedmiotów | Pełny obieg |
+|---|---|
+| do 720 | co 12 h (2× dziennie) |
+| 1 440 | co ~24 h |
+| 3 000 | średnio co ~50 h (droższe częściej) |
+
+Aktualny stan widać w panelu na stronie **Status**: tempo, wiek cen, błędy i ostatnie zapytania. Przedmioty sprzedane w całości nie są już odpytywane.
+
+## Import CSV
+
+Panel → **Import** (wgraj plik albo wklej wiersze) albo `python -m tracker import zakupy.csv`. Jeden wiersz = jeden zakup lub sprzedaż, kolumny rozdzielone średnikiem (tak zapisuje polski Excel: „CSV UTF-8” albo „CSV rozdzielany średnikami”):
+
+```
+nazwa;ilość;cena;data;typ
+AK-47 | Redline (Field-Tested);2;52,10;2026-11-03
+https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026
+Dreams & Nightmares Case;10;7,50;2026-12-01;sprzedaż
+Kilowatt Case
+```
+
+- **nazwa**: dokładnie jak na rynku Steam (po angielsku, ze stanem w nawiasie) albo link do przedmiotu na rynku;
+- **ilość** i **cena** za sztukę: razem albo wcale (sama nazwa = tylko obserwowanie ceny);
+- **data**: `RRRR-MM-DD` albo `DD.MM.RRRR`; pusta = dzisiaj;
+- **typ**: pusty / `kupno` albo `sprzedaż`. Nagłówek jest opcjonalny.
+
+Najpierw widzisz podgląd. Przy jakimkolwiek błędzie nic nie jest zapisywane, a panel pokazuje numery wierszy do poprawienia.
+
+## Komendy terminala
+
+Na serwerze zamiast `python` używaj `.venv/bin/python` (albo najpierw `source .venv/bin/activate`).
+
+```bash
+python -m tracker buy "AK-47 | Redline (Field-Tested)" 2 52,10 --date 2026-11-03   # zakup (alias: add)
+python -m tracker sell redline 1 60,00              # sprzedaż (wystarczy fragment nazwy)
+python -m tracker watch "Kilowatt Case"             # tylko obserwuj cenę
+python -m tracker show                              # pozycje z zyskiem/stratą (--all: też sprzedane)
+python -m tracker tx [redline]                      # lista transakcji
+python -m tracker history redline                   # historia cen
+python -m tracker import zakupy.csv                 # import CSV
+python -m tracker update [--force]                  # jednorazowe pobranie cen
+python -m tracker worker                            # pobieranie bez przerwy
+python -m tracker web [--port 8080]                 # panel www
+python -m tracker status                            # stan workera
+python -m tracker backup [--keep 14]                # kopia bazy
+python -m tracker remove redline --yes              # usuń przedmiot razem z historią
+```
+
+Przedmioty z innych gier: `--appid` (np. 440 = Team Fortress 2, 570 = Dota 2) albo po prostu link z rynku.
+
+## Ustawienia
+
+Zmienne środowiskowe (na serwerze w `/etc/steam-tracker.env`) albo opcje w komendzie:
+
+| Zmienna | Opcja | Domyślnie | Znaczenie |
+|---|---|---|---|
+| `STEAM_TRACKER_INTERVAL` | `--interval` | `60` | sekundy między zapytaniami do Steama |
+| `STEAM_TRACKER_MIN_AGE_HOURS` | `--min-age` | `12` | jeden przedmiot najczęściej co tyle godzin |
+| `STEAM_TRACKER_TZ` | `--tz` | `Europe/Warsaw` | strefa czasowa dni na wykresie |
+| `STEAM_TRACKER_DB` | `--db` | `data/tracker.db` | plik bazy |
+| `STEAM_TRACKER_CURRENCY` | `--currency` | `PLN` | waluta nowej bazy (potem stała) |
+| `STEAM_TRACKER_HOST` / `STEAM_TRACKER_PORT` | `web --host` / `web --port` | `127.0.0.1` / `8080` | adres panelu |
+
+Opcje `--db`, `--currency`, `--tz`, `--interval` i `--min-age` wpisuje się przed nazwą komendy, np. `python -m tracker --interval 90 worker`.
+
+## Rozwiązywanie problemów
+
+| Problem | Co zrobić |
+|---|---|
+| Przy przedmiocie „! nie ma na Steamie” | Nazwa nie zgadza się z rynkiem. Usuń przedmiot i dodaj go ponownie, wklejając link z rynku Steam. |
+| W panelu „Worker nie działa” | Na serwerze: `sudo systemctl status steam-tracker-worker` i `journalctl -u steam-tracker-worker -n 50`. Lokalnie: uruchom `python -m tracker worker`. |
+| Pauza po „429” | Steam chwilowo blokuje Twój adres IP. Worker poczeka sam; nie restartuj go w kółko. Jeśli blokady wracają, zwiększ `STEAM_TRACKER_INTERVAL` (np. do 90). |
+| „Address already in use” przy `web` | Port 8080 jest zajęty — uruchom z `--port 8081` (na serwerze zmień `STEAM_TRACKER_PORT`). |
+| Przy zakupie „≈ szacunkowa” | Zakup przeniesiony ze starszej wersji bazy, która nie znała cen zakupu. Popraw cenę: strona przedmiotu → „edytuj”. |
+| „baza jest w walucie PLN, a podano …” | Waluta bazy jest stała. Dla innej waluty użyj osobnej bazy: `--db data/eur.db --currency EUR`. |
+
+## Struktura projektu
+
+```
+tracker/
+  steam.py      pobieranie ceny jednego przedmiotu ze Steama
+  db.py         baza SQLite (przedmioty, transakcje, ceny, log) + migracje
+  portfolio.py  pozycje, średni koszt, zysk/strata, dzienna wartość portfela
+  worker.py     harmonogram pobierania: tempo, priorytety, ponowienia, pauzy po 429
+  importer.py   import CSV
+  cli.py        komendy terminala
+  web/          panel (FastAPI + Jinja2, wykresy w czystym SVG/JS bez bibliotek)
+deploy/         usługi systemd i skrypt instalacji na Ubuntu
+tests/          testy (unittest)
+```
+
+## Testy
+
+```bash
+pip install -r requirements-dev.txt
+python -m unittest discover -s tests -t .
+```

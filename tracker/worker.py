@@ -1,0 +1,354 @@
+"""Worker: działa bez przerwy i pobiera ceny po kolei, równym tempem przez całą dobę.
+
+Zasady:
+  * jedno zapytanie co `interval` sekund (domyślnie 60 s = 1440 zapytań na dobę),
+  * przedmiot nie jest odpytywany częściej niż co `min_age_hours` (domyślnie 12 h = max 2× dziennie),
+  * kolejność: ręcznie odświeżane → ponowienia po błędzie → nowe przedmioty bez ceny →
+    najdłużej nieaktualne, przy czym droższe pozycje mają pierwszeństwo,
+  * błąd sieci lub Steama: ponowienie tego przedmiotu po 30 s, 1 min, 2 min, 5 min… (max co 1 h);
+    kilka błędów z rzędu = krótka pauza całego workera,
+  * 429 (za dużo zapytań): pauza 15 min, potem 30 min, 1 h… (max 6 h) i wolniejsze tempo,
+    które po dobie bez blokady wraca do normy.
+
+Stan (pauzy, tempo, ostatnie zapytanie) jest w bazie, więc restart nie zaczyna od nowa
+i nie pyta Steama w trakcie blokady.
+"""
+
+from __future__ import annotations
+
+import logging
+import signal
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+from . import db, portfolio
+from .money import format_money
+from .steam import RateLimited, SteamError, SteamMarket
+
+log = logging.getLogger("tracker.worker")
+
+RETRY_STEPS = [30, 60, 120, 300, 900, 1800, 3600]  # sekundy do ponowienia po kolejnych błędach
+
+
+@dataclass
+class WorkerConfig:
+    interval: float = 60.0  # sekundy między zapytaniami
+    min_age_hours: float = 12.0  # najczęściej co tyle godzin dla jednego przedmiotu
+    ratelimit_pause: float = 15 * 60
+    ratelimit_pause_max: float = 6 * 3600
+    error_streak_limit: int = 3  # tyle błędów z rzędu = pauza całego workera
+    error_pause_max: float = 30 * 60
+    not_found_retry_hours: float = 24.0
+    max_slowdown: float = 4.0
+    tz: str = db.DEFAULT_TZ
+
+
+def _ts(clock_value: float) -> datetime:
+    return datetime.fromtimestamp(int(clock_value), tz=timezone.utc)
+
+
+class Worker:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        market: SteamMarket,
+        config: WorkerConfig | None = None,
+        clock=time.time,
+    ):
+        self.conn = conn
+        self.market = market
+        self.config = config or WorkerConfig()
+        self.clock = clock
+        self.currency = market.currency
+        self._stop = threading.Event()
+        self._last_prune = 0.0
+        self._last_heartbeat = 0.0
+
+    # ----- stan w bazie -----
+
+    def _state_float(self, key: str, default: float = 0.0) -> float:
+        value = db.get_meta(self.conn, key)
+        try:
+            return float(value) if value is not None else default
+        except ValueError:
+            return default
+
+    def _set_state(self, **values) -> None:
+        db.set_meta(self.conn, {f"worker_{k}": v for k, v in values.items()})
+
+    def state(self) -> dict[str, float]:
+        keys = ["paused_until", "last_request_at", "ratelimit_streak", "error_streak", "slowdown",
+                "slowdown_changed_at", "last_ratelimit_at"]
+        out = {k: self._state_float(f"worker_{k}") for k in keys}
+        out["slowdown"] = out["slowdown"] or 1.0
+        return out
+
+    @property
+    def effective_interval(self) -> float:
+        return self.config.interval * self.state()["slowdown"]
+
+    # ----- wybór przedmiotu -----
+
+    def pick(self, now: float) -> tuple[portfolio.Position | None, float]:
+        """Następny przedmiot do pobrania albo (None, ile sekund czekać na najbliższy)."""
+        now_dt = _ts(now)
+        min_age = timedelta(hours=self.config.min_age_hours)
+        best_key = None
+        best: portfolio.Position | None = None
+        next_due: datetime | None = None
+
+        for pos in portfolio.positions(self.conn):
+            item = pos.item
+            if not pos.tracked:
+                continue
+            next_try = db.from_iso(item.next_try_at)
+            if next_try and next_try > now_dt:
+                next_due = next_try if next_due is None else min(next_due, next_try)
+                continue
+
+            last_ok = db.from_iso(item.last_ok_at)
+            if item.force_refresh:
+                key = (0, 0.0, item.id)
+            elif item.fail_count > 0:
+                key = (1, next_try.timestamp() if next_try else 0.0, item.id)
+            elif item.status == "not_found":
+                key = (3, 0.0, item.id)
+            elif last_ok is None:
+                key = (2, db.from_iso(item.added_at).timestamp(), item.id)
+            else:
+                due_at = last_ok + min_age
+                if due_at > now_dt:
+                    next_due = due_at if next_due is None else min(next_due, due_at)
+                    continue
+                age = (now_dt - last_ok).total_seconds()
+                key = (4, -age * pos.weight, item.id)
+
+            if best_key is None or key < best_key:
+                best_key, best = key, pos
+
+        if best is not None:
+            return best, 0.0
+        if next_due is None:
+            return None, 600.0
+        return None, max(1.0, min((next_due - now_dt).total_seconds(), 600.0))
+
+    # ----- jeden krok -----
+
+    def step(self) -> float:
+        """Robi co najwyżej jedno zapytanie. Zwraca, ile sekund poczekać przed kolejnym krokiem."""
+        now = self.clock()
+        st = self.state()
+
+        if st["paused_until"] > now:
+            return st["paused_until"] - now
+
+        if st["last_request_at"]:
+            wait = st["last_request_at"] + self.config.interval * st["slowdown"] - now
+            if wait > 0:
+                return wait
+
+        pos, wait = self.pick(now)
+        if pos is None:
+            return wait
+
+        self.fetch(pos, now, st)
+        return 0.0
+
+    def fetch(self, pos: portfolio.Position, now: float, st: dict[str, float]) -> str:
+        item = pos.item
+        now_dt = _ts(now)
+        conn = self.conn
+        self._set_state(last_request_at=now)
+
+        try:
+            result = self.market.price(item.name, item.appid)
+        except RateLimited as err:
+            streak = int(st["ratelimit_streak"]) + 1
+            pause = min(self.config.ratelimit_pause * 2 ** (streak - 1), self.config.ratelimit_pause_max)
+            slowdown = min(st["slowdown"] * 1.5, self.config.max_slowdown)
+            with conn:
+                db.log_fetch(conn, now_dt, item.id, "ratelimited", f"pauza {int(pause // 60)} min")
+                conn.execute("UPDATE items SET last_try_at = ? WHERE id = ?", (db.iso(now_dt), item.id))
+            self._set_state(paused_until=now + pause, ratelimit_streak=streak, slowdown=slowdown,
+                            slowdown_changed_at=now, last_ratelimit_at=now)
+            log.warning("Steam: za dużo zapytań (429) — pauza %d min, tempo co %d s. %s",
+                        pause // 60, self.config.interval * slowdown, err)
+            return "ratelimited"
+        except SteamError as err:
+            fails = item.fail_count + 1
+            retry = RETRY_STEPS[min(fails, len(RETRY_STEPS)) - 1]
+            streak = int(st["error_streak"]) + 1
+            with conn:
+                db.log_fetch(conn, now_dt, item.id, "error", str(err))
+                conn.execute(
+                    "UPDATE items SET fail_count = ?, next_try_at = ?, last_try_at = ?, last_error = ? WHERE id = ?",
+                    (fails, db.iso(now_dt + timedelta(seconds=retry)), db.iso(now_dt), str(err), item.id),
+                )
+            values = {"error_streak": streak}
+            if streak >= self.config.error_streak_limit:
+                pause = min(60 * 2 ** (streak - self.config.error_streak_limit), self.config.error_pause_max)
+                values["paused_until"] = now + pause
+                log.warning("%d błędów z rzędu — pauza %d s (%s)", streak, pause, err)
+            self._set_state(**values)
+            log.info("Błąd: %s — ponowię za %d s (%s)", item.name, retry, err)
+            return "error"
+
+        if not result.found:
+            retry_at = now_dt + timedelta(hours=self.config.not_found_retry_hours)
+            with conn:
+                db.log_fetch(conn, now_dt, item.id, "not_found")
+                conn.execute(
+                    "UPDATE items SET status = 'not_found', fail_count = 0, force_refresh = 0, next_try_at = ?, "
+                    "last_try_at = ?, last_error = ? WHERE id = ?",
+                    (db.iso(retry_at), db.iso(now_dt), "Steam nie zna przedmiotu o takiej nazwie", item.id),
+                )
+            self._set_state(error_streak=0)
+            log.info("Nie znaleziono na Steamie: %s", item.name)
+            return "not_found"
+
+        with conn:
+            db.save_price(conn, item.id, self.currency, result.lowest, result.median, result.volume,
+                          when=now_dt, tz=self.config.tz)
+            db.log_fetch(conn, now_dt, item.id, "ok")
+            first_price = portfolio.valuation(result.median, result.lowest)
+            if first_price is not None:
+                # zakupy z etapu 1 bez żadnej ceny dostają szacunek z pierwszej pobranej ceny
+                cur = conn.execute(
+                    "UPDATE transactions SET unit_price = ? WHERE item_id = ? AND estimated = 1 AND unit_price = 0",
+                    (first_price, item.id),
+                )
+                if cur.rowcount:
+                    db.bump_revision(conn)
+            conn.execute(
+                "UPDATE items SET status = 'ok', last_ok_at = ?, last_try_at = ?, next_try_at = NULL, "
+                "fail_count = 0, last_error = NULL, force_refresh = 0 WHERE id = ?",
+                (db.iso(now_dt), db.iso(now_dt), item.id),
+            )
+        values: dict[str, float] = {"error_streak": 0, "ratelimit_streak": 0}
+        quiet_since = max(st["last_ratelimit_at"], st["slowdown_changed_at"])
+        if st["slowdown"] > 1.0 and now - quiet_since > 24 * 3600:
+            values["slowdown"] = max(1.0, st["slowdown"] / 1.5)
+            values["slowdown_changed_at"] = now
+        self._set_state(**values)
+        log.info("%s: mediana %s, najniższa %s, sprzedaż %s", item.name,
+                 format_money(result.median, self.currency), format_money(result.lowest, self.currency),
+                 result.volume if result.volume is not None else "—")
+        return "ok"
+
+    # ----- pętla -----
+
+    def stop(self, *_args) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        """Pętla na zawsze (do SIGTERM od systemd albo Ctrl+C)."""
+        try:
+            signal.signal(signal.SIGTERM, self.stop)
+        except ValueError:  # nie w głównym wątku (np. testy)
+            pass
+        log.info("Worker start: zapytanie co %d s, przedmiot max co %g h, waluta %s",
+                 self.config.interval, self.config.min_age_hours, self.currency)
+        self._set_state(interval=self.config.interval, min_age_hours=self.config.min_age_hours)
+        try:
+            while not self._stop.is_set():
+                self._heartbeat()
+                try:
+                    wait = self.step()
+                except sqlite3.OperationalError as err:  # np. chwilowo zablokowana baza
+                    log.warning("Baza: %s — ponowię za 10 s", err)
+                    wait = 10.0
+                if wait > 0:
+                    self._stop.wait(min(wait, 5.0))  # krótkie odcinki: szybka reakcja na nowe przedmioty i Ctrl+C
+        except KeyboardInterrupt:
+            pass
+        log.info("Worker zatrzymany")
+
+    def _heartbeat(self) -> None:
+        now = self.clock()
+        if now - self._last_heartbeat < 20:
+            return
+        self._last_heartbeat = now
+        self._set_state(heartbeat=now)
+        if now - self._last_prune > 3600:
+            db.prune_log(self.conn, _ts(now) - timedelta(days=14))
+            self._last_prune = now
+
+    def run_until_idle(self, on_result=None) -> int:
+        """Tryb jednorazowy (`python -m tracker update`): pobiera wszystko, co czeka, i kończy.
+
+        Zwraca 0, a 2 przy blokadzie 429.
+        """
+        while True:
+            now = self.clock()
+            st = self.state()
+            if st["paused_until"] > now:
+                return 2
+            pos, _ = self.pick(now)
+            if pos is None:
+                return 0
+            if st["last_request_at"]:
+                wait = st["last_request_at"] + self.config.interval - now
+                if wait > 0:
+                    time.sleep(wait)
+                    now = self.clock()
+            outcome = self.fetch(pos, now, st)
+            if on_result:
+                on_result(pos, outcome)
+            if outcome == "ratelimited":
+                return 2
+            if outcome == "error" and self.state()["paused_until"] > self.clock():
+                return 1
+
+
+def status(conn: sqlite3.Connection, config: WorkerConfig, now: datetime | None = None) -> dict:
+    """Podsumowanie stanu workera do panelu i `python -m tracker status`."""
+    now = now or db.now_utc()
+    ts = now.timestamp()
+
+    def f(key: str) -> float:
+        try:
+            return float(db.get_meta(conn, f"worker_{key}") or 0)
+        except ValueError:
+            return 0.0
+
+    heartbeat = f("heartbeat")
+    paused_until = f("paused_until")
+    slowdown = f("slowdown") or 1.0
+    base_interval = f("interval") or config.interval  # ustawienia działającego workera
+    min_age_hours = f("min_age_hours") or config.min_age_hours
+    interval = base_interval * slowdown
+
+    tracked = [p for p in portfolio.positions(conn) if p.tracked]
+    never = sum(1 for p in tracked if p.item.last_ok_at is None and p.item.status != "not_found")
+    errors = [p for p in tracked if p.item.fail_count > 0 or p.item.status == "not_found"]
+    ages = [(now - db.from_iso(p.item.last_ok_at)).total_seconds() / 3600 for p in tracked if p.item.last_ok_at]
+    stale = sum(1 for a in ages if a > 24)
+
+    counts = db.log_counts_since(conn, now - timedelta(hours=24))
+    cycle_hours = max(min_age_hours, len(tracked) * interval / 3600) if tracked else 0
+
+    return {
+        "alive": heartbeat > 0 and ts - heartbeat < 180,
+        "heartbeat": _ts(heartbeat) if heartbeat else None,
+        "paused": paused_until > ts,
+        "paused_until": _ts(paused_until) if paused_until > ts else None,
+        "last_request": _ts(f("last_request_at")) if f("last_request_at") else None,
+        "interval": interval,
+        "base_interval": base_interval,
+        "min_age_hours": min_age_hours,
+        "slowdown": slowdown,
+        "per_day": int(86400 / interval),
+        "tracked": len(tracked),
+        "never": never,
+        "stale": stale,
+        "errors": errors,
+        "avg_age_hours": sum(ages) / len(ages) if ages else None,
+        "max_age_hours": max(ages) if ages else None,
+        "cycle_hours": cycle_hours,
+        "requests_24h": sum(counts.values()),
+        "counts_24h": counts,
+        "last_ratelimit": _ts(f("last_ratelimit_at")) if f("last_ratelimit_at") else None,
+    }

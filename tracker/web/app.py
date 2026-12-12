@@ -1,0 +1,386 @@
+"""Panel www (FastAPI): wykres wartości portfela, zysk/strata, pozycje, dodawanie zakupów i import CSV.
+
+Uruchamiany na serwerze tylko na 127.0.0.1 — dostęp z zewnątrz przez Cloudflare Tunnel
+z Cloudflare Access (logowanie), bez otwierania portów.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+from fastapi import FastAPI, Form, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from .. import __version__, db, importer, portfolio
+from ..money import _SYMBOLS, format_money
+from ..worker import WorkerConfig, status as worker_status
+
+HERE = Path(__file__).resolve().parent
+
+MESSAGES = {
+    "added": "Dodano zakup.",
+    "watch": "Dodano do obserwowanych — cena pojawi się po najbliższym pobraniu.",
+    "tx_added": "Zapisano transakcję.",
+    "tx_updated": "Zapisano zmiany.",
+    "tx_deleted": "Usunięto transakcję.",
+    "item_deleted": "Usunięto przedmiot.",
+    "refresh": "Cena zostanie pobrana przy najbliższym zapytaniu workera.",
+}
+
+
+def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastAPI:
+    config = config or WorkerConfig()
+    tz = config.tz
+    zone = ZoneInfo(tz)
+
+    conn0 = db.connect(db_path, tz)
+    currency = db.ensure_currency(conn0, None)
+    conn0.close()
+    symbol = _SYMBOLS.get(currency, currency)
+
+    app = FastAPI(title="Steam Tracker", docs_url=None, redoc_url=None, openapi_url=None)
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    templates = Jinja2Templates(directory=HERE / "templates")
+    cache: dict = {}
+
+    # ---------- formatowanie w szablonach ----------
+
+    def zl(cents):
+        return format_money(cents, currency)
+
+    def zl_signed(cents):
+        if cents is None:
+            return "—"
+        return ("+" if cents > 0 else "") + format_money(cents, currency).replace("-", "−")
+
+    def pct(x):
+        if x is None:
+            return "—"
+        return f"{x * 100:+.1f}%".replace(".", ",").replace("-", "−")
+
+    def sign_class(x):
+        if x is None or x == 0:
+            return ""
+        return "pos" if x > 0 else "neg"
+
+    def local_dt(value, fmt="%d.%m.%Y %H:%M"):
+        if not value:
+            return "—"
+        dt = db.from_iso(value) if isinstance(value, str) else value
+        return dt.astimezone(zone).strftime(fmt)
+
+    def ago(value):
+        if not value:
+            return "nigdy"
+        dt = db.from_iso(value) if isinstance(value, str) else value
+        sec = (db.now_utc() - dt).total_seconds()
+        if sec < 0:
+            return "za " + ago_text(-sec)
+        return ago_text(sec) + " temu"
+
+    def ago_text(sec):
+        if sec < 90:
+            return f"{int(sec)} s"
+        if sec < 5400:
+            return f"{int(sec // 60)} min"
+        if sec < 48 * 3600:
+            return f"{int(sec // 3600)} h"
+        return f"{int(sec // 86400)} dni"
+
+    def num(value, digits=1):
+        if value is None:
+            return "—"
+        return f"{value:,.{digits}f}".replace(",", " ").replace(".", ",")
+
+    def pl_date(value):
+        return datetime.fromisoformat(value).strftime("%d.%m.%Y") if value else "—"
+
+    def listing_url(item):
+        return f"https://steamcommunity.com/market/listings/{item.appid}/{quote(item.name, safe='')}"
+
+    env = templates.env
+    env.filters.update(zl=zl, zl_signed=zl_signed, pct=pct, sign=sign_class, dt=local_dt, ago=ago,
+                       pl_date=pl_date, num=num)
+    env.globals.update(currency=currency, symbol=symbol, listing_url=listing_url, version=__version__)
+
+    # ---------- pomocnicze ----------
+
+    def connect() -> sqlite3.Connection:
+        return db.connect(db_path, tz)
+
+    def render(request: Request, name: str, ctx: dict, status_code: int = 200) -> HTMLResponse:
+        conn = connect()
+        try:
+            ctx.setdefault("worker", worker_status(conn, config))
+        finally:
+            conn.close()
+        ctx["msg"] = MESSAGES.get(request.query_params.get("msg", ""))
+        ctx["today"] = db.today(tz)
+        return templates.TemplateResponse(request, name, ctx, status_code=status_code)
+
+    def redirect(url: str) -> RedirectResponse:
+        return RedirectResponse(url, status_code=303)
+
+    def series(conn: sqlite3.Connection) -> list[dict]:
+        key = (
+            conn.execute("SELECT MAX(id) FROM prices").fetchone()[0],
+            db.get_meta(conn, "tx_rev"),
+            db.today(tz),
+        )
+        if cache.get("series_key") != key:
+            points = portfolio.daily_series(conn, db.today(tz))
+            cache["series"] = [{"d": p.day, "v": p.value, "i": p.invested, "r": p.realized} for p in points]
+            cache["series_key"] = key
+        return cache["series"]
+
+    @app.middleware("http")
+    async def same_origin_posts(request: Request, call_next):
+        # formularze tylko z tej samej strony (ochrona przed CSRF)
+        if request.method == "POST" and request.headers.get("sec-fetch-site") == "cross-site":
+            return PlainTextResponse("Zablokowano: żądanie z innej strony.", status_code=403)
+        response = await call_next(request)
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
+
+    # ---------- strony ----------
+
+    @app.get("/", response_class=HTMLResponse)
+    def index(request: Request):
+        conn = connect()
+        try:
+            items = portfolio.positions(conn)
+            summary = portfolio.summarize(items)
+            points = series(conn)
+        finally:
+            conn.close()
+        items.sort(key=lambda p: (-(p.value or 0), p.item.name.lower()))
+        change = None
+        if len(points) >= 2:
+            a, b = points[-2], points[-1]
+            change = (b["v"] - b["i"]) - (a["v"] - a["i"])
+        return render(request, "index.html", {
+            "items": items, "summary": summary, "series": points, "change": change,
+            "closed_count": sum(1 for p in items if p.closed),
+        })
+
+    @app.get("/item/{item_id}", response_class=HTMLResponse)
+    def item_page(request: Request, item_id: int):
+        return item_view(request, item_id)
+
+    def item_view(request: Request, item_id: int, error: str | None = None, form: dict | None = None,
+                  status_code: int = 200):
+        conn = connect()
+        try:
+            pos = portfolio.position(conn, item_id)
+            if pos is None:
+                return render(request, "not_found.html", {}, status_code=404)
+            txs = db.list_transactions(conn, item_id)
+            history = list(reversed(db.price_history(conn, item_id)))
+        finally:
+            conn.close()
+        prices = [{"t": r["fetched_at"], "m": r["median"], "l": r["lowest"], "n": r["volume"]} for r in history]
+        return render(request, "item.html", {
+            "pos": pos, "item": pos.item, "txs": list(reversed(txs)), "prices": prices,
+            "error": error, "form": form or {"kind": "buy", "date": db.today(tz)},
+        }, status_code=status_code)
+
+    @app.post("/item/{item_id}/tx")
+    def add_tx(request: Request, item_id: int, kind: str = Form("buy"), quantity: str = Form(""),
+               price: str = Form(""), date: str = Form(""), note: str = Form("")):
+        form = {"kind": kind, "quantity": quantity, "price": price, "date": date, "note": note}
+        conn = connect()
+        try:
+            if db.get_item(conn, item_id) is None:
+                return render(request, "not_found.html", {}, status_code=404)
+            try:
+                tx = _parse_tx(kind, quantity, price, date, tz)
+                existing = [(t.date, t.kind, t.quantity, t.id) for t in db.list_transactions(conn, item_id)]
+                if portfolio.oversold(existing + [(tx["day"], tx["kind"], tx["quantity"], 10**9)]):
+                    raise importer.InputError("sprzedajesz więcej sztuk, niż masz w tym dniu")
+            except importer.InputError as err:
+                conn.close()
+                return item_view(request, item_id, error=str(err), form=form, status_code=400)
+            db.add_transaction(conn, item_id, tx["kind"], tx["quantity"], tx["price"], tx["day"], note=note.strip())
+        finally:
+            conn.close()
+        return redirect(f"/item/{item_id}?msg=tx_added")
+
+    @app.post("/item/{item_id}/refresh")
+    def refresh(item_id: int):
+        conn = connect()
+        try:
+            db.request_refresh(conn, item_id)
+        finally:
+            conn.close()
+        return redirect(f"/item/{item_id}?msg=refresh")
+
+    @app.post("/item/{item_id}/delete")
+    def delete_item(item_id: int):
+        conn = connect()
+        try:
+            db.remove_item(conn, item_id)
+        finally:
+            conn.close()
+        return redirect("/?msg=item_deleted")
+
+    @app.get("/tx/{tx_id}/edit", response_class=HTMLResponse)
+    def edit_tx_page(request: Request, tx_id: int):
+        conn = connect()
+        try:
+            tx = db.get_transaction(conn, tx_id)
+            item = db.get_item(conn, tx.item_id) if tx else None
+        finally:
+            conn.close()
+        if tx is None:
+            return render(request, "not_found.html", {}, status_code=404)
+        form = {"kind": tx.kind, "quantity": str(tx.quantity), "price": format_money(tx.unit_price, currency)
+                .replace(" " + symbol, "").replace(" ", ""), "date": tx.date, "note": tx.note or ""}
+        return render(request, "tx_edit.html", {"tx": tx, "item": item, "form": form, "error": None})
+
+    @app.post("/tx/{tx_id}/edit")
+    def edit_tx(request: Request, tx_id: int, kind: str = Form("buy"), quantity: str = Form(""),
+                price: str = Form(""), date: str = Form(""), note: str = Form("")):
+        form = {"kind": kind, "quantity": quantity, "price": price, "date": date, "note": note}
+        conn = connect()
+        try:
+            tx = db.get_transaction(conn, tx_id)
+            if tx is None:
+                return render(request, "not_found.html", {}, status_code=404)
+            item = db.get_item(conn, tx.item_id)
+            try:
+                new = _parse_tx(kind, quantity, price, date, tz)
+                others = [(t.date, t.kind, t.quantity, t.id) for t in db.list_transactions(conn, tx.item_id)
+                          if t.id != tx_id]
+                if portfolio.oversold(others + [(new["day"], new["kind"], new["quantity"], tx_id)]):
+                    raise importer.InputError("po tej zmianie sprzedaż przekroczyłaby posiadaną ilość")
+            except importer.InputError as err:
+                return render(request, "tx_edit.html", {"tx": tx, "item": item, "form": form, "error": str(err)},
+                              status_code=400)
+            db.update_transaction(conn, tx_id, new["kind"], new["quantity"], new["price"], new["day"], note.strip())
+        finally:
+            conn.close()
+        return redirect(f"/item/{tx.item_id}?msg=tx_updated")
+
+    @app.post("/tx/{tx_id}/delete")
+    def delete_tx(request: Request, tx_id: int):
+        conn = connect()
+        try:
+            tx = db.get_transaction(conn, tx_id)
+            if tx is None:
+                return redirect("/")
+            others = [(t.date, t.kind, t.quantity, t.id) for t in db.list_transactions(conn, tx.item_id)
+                      if t.id != tx_id]
+            if portfolio.oversold(others):
+                conn.close()
+                return item_view(request, tx.item_id,
+                                 error="Nie można usunąć tego zakupu — późniejsza sprzedaż przekroczyłaby "
+                                       "posiadaną ilość. Najpierw usuń albo popraw sprzedaż.", status_code=400)
+            db.delete_transaction(conn, tx_id)
+        finally:
+            conn.close()
+        return redirect(f"/item/{tx.item_id}?msg=tx_deleted")
+
+    @app.get("/add", response_class=HTMLResponse)
+    def add_page(request: Request):
+        return render(request, "add.html", {"form": {"date": db.today(tz)}, "error": None})
+
+    @app.post("/add")
+    def add(request: Request, name: str = Form(""), quantity: str = Form(""), price: str = Form(""),
+            date: str = Form(""), note: str = Form(""), watch: str = Form("")):
+        form = {"name": name, "quantity": quantity, "price": price, "date": date, "note": note, "watch": watch}
+        conn = connect()
+        try:
+            try:
+                appid, item_name = importer.parse_name(name)
+                tx = None if watch else _parse_tx("buy", quantity, price, date, tz)
+            except importer.InputError as err:
+                return render(request, "add.html", {"form": form, "error": str(err)}, status_code=400)
+            item_id = db.ensure_item(conn, item_name, appid)
+            if tx:
+                db.add_transaction(conn, item_id, "buy", tx["quantity"], tx["price"], tx["day"], note=note.strip())
+        finally:
+            conn.close()
+        return redirect(f"/item/{item_id}?msg={'watch' if watch else 'added'}")
+
+    @app.get("/import", response_class=HTMLResponse)
+    def import_page(request: Request):
+        return render(request, "import.html", {"text": "", "errors": [], "result": None, "preview": None})
+
+    @app.post("/import", response_class=HTMLResponse)
+    async def import_csv(request: Request, file: UploadFile | None = None, text: str = Form(""),
+                         confirm: str = Form("")):
+        if file is not None and file.filename:
+            raw = await file.read()
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("cp1250")  # CSV z polskiego Excela
+        conn = connect()
+        try:
+            rows, errors = importer.parse_csv(text, db.today(tz))
+            if not rows and not errors:
+                errors = ["plik jest pusty"]
+            errors += importer.check_rows(conn, rows)
+            if errors:
+                return render(request, "import.html", {"text": text, "errors": errors, "result": None,
+                                                       "preview": None}, status_code=400)
+            if not confirm:
+                return render(request, "import.html", {"text": text, "errors": [], "result": None, "preview": rows})
+            result = importer.apply_rows(conn, rows)
+        finally:
+            conn.close()
+        return render(request, "import.html", {"text": "", "errors": [], "result": result, "preview": None})
+
+    @app.get("/status", response_class=HTMLResponse)
+    def status_page(request: Request):
+        conn = connect()
+        try:
+            log_rows = db.recent_log(conn, 80)
+        finally:
+            conn.close()
+        return render(request, "status.html", {"log": log_rows, "config": config})
+
+    # ---------- API ----------
+
+    @app.get("/api/series")
+    def api_series():
+        conn = connect()
+        try:
+            return JSONResponse({"currency": currency, "series": series(conn)})
+        finally:
+            conn.close()
+
+    @app.get("/api/summary")
+    def api_summary():
+        conn = connect()
+        try:
+            s = portfolio.summarize(portfolio.positions(conn))
+        finally:
+            conn.close()
+        return {"currency": currency, "value": s.value, "invested": s.invested, "unrealized": s.unrealized,
+                "realized": s.realized, "positions": s.positions, "units": s.units}
+
+    @app.get("/healthz", response_class=PlainTextResponse)
+    def healthz():
+        return "ok"
+
+    return app
+
+
+def _parse_tx(kind: str, quantity: str, price: str, day: str, tz: str) -> dict:
+    if kind not in ("buy", "sell"):
+        raise importer.InputError("nieznany rodzaj transakcji")
+    return {
+        "kind": kind,
+        "quantity": importer.parse_quantity(quantity),
+        "price": importer.parse_amount(price),
+        "day": importer.parse_day(day, db.today(tz)),
+    }

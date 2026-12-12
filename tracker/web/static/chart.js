@@ -1,0 +1,309 @@
+/* Prosty wykres liniowy w SVG: oś czasu, siatka, celownik z podpowiedzią, obsługa klawiatury.
+   Bez zewnętrznych bibliotek. Nazwy i wartości wstawiane przez textContent. */
+(function () {
+  "use strict";
+
+  var NS = "http://www.w3.org/2000/svg";
+  var HOUR = 36e5;
+  var DAY = 864e5;
+  var MONTHS = ["sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru"];
+
+  function svg(tag, attrs, parent) {
+    var n = document.createElementNS(NS, tag);
+    for (var k in attrs) n.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(n);
+    return n;
+  }
+
+  function html(tag, cls, parent, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    if (parent) parent.appendChild(n);
+    return n;
+  }
+
+  function niceStep(range, count) {
+    var raw = range / Math.max(count, 1);
+    var mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    var n = raw / mag;
+    var s = n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10;
+    return s * mag;
+  }
+
+  function yScale(min, max, count) {
+    var allPositive = min >= 0;
+    if (min === max) {
+      var pad = Math.abs(min) * 0.1 || 100;
+      min -= pad;
+      max += pad;
+    } else {
+      var extra = (max - min) * 0.06;
+      min -= extra;
+      max += extra;
+    }
+    if (allPositive && min < 0) min = 0;
+    var step = niceStep(max - min, count);
+    var lo = Math.floor(min / step) * step;
+    var hi = Math.ceil(max / step) * step;
+    var ticks = [];
+    for (var v = lo; v <= hi + step / 2; v += step) ticks.push(Math.round(v * 1e6) / 1e6);
+    return { lo: lo, hi: hi, step: step, ticks: ticks };
+  }
+
+  function timeTicks(t0, t1, maxTicks) {
+    var span = Math.max(t1 - t0, HOUR);
+    var cands = [
+      { h: 3 }, { h: 6 }, { h: 12 }, { d: 1 }, { d: 2 }, { d: 7 }, { d: 14 },
+      { m: 1 }, { m: 2 }, { m: 3 }, { m: 6 }, { m: 12 }, { m: 24 }
+    ];
+    var c = cands[cands.length - 1];
+    for (var i = 0; i < cands.length; i++) {
+      var ms = cands[i].h ? cands[i].h * HOUR : cands[i].d ? cands[i].d * DAY : cands[i].m * 30.44 * DAY;
+      if (span / ms <= maxTicks) { c = cands[i]; break; }
+    }
+    var out = [];
+    var d = new Date(t0);
+    if (c.h) {
+      d.setMinutes(0, 0, 0);
+      while (d.getHours() % c.h) d.setHours(d.getHours() + 1);
+      while (d.getTime() < t0) d.setHours(d.getHours() + c.h);
+      for (; d.getTime() <= t1; d.setHours(d.getHours() + c.h)) out.push(d.getTime());
+      return { ticks: out, unit: "h" };
+    }
+    if (c.d) {
+      d.setHours(0, 0, 0, 0);
+      if (c.d === 7 || c.d === 14) while (d.getDay() !== 1) d.setDate(d.getDate() + 1);
+      while (d.getTime() < t0) d.setDate(d.getDate() + c.d);
+      for (; d.getTime() <= t1; d.setDate(d.getDate() + c.d)) out.push(d.getTime());
+      return { ticks: out, unit: "d" };
+    }
+    d.setDate(1);
+    d.setHours(0, 0, 0, 0);
+    while (d.getTime() < t0 || d.getMonth() % c.m) d.setMonth(d.getMonth() + 1);
+    for (; d.getTime() <= t1; d.setMonth(d.getMonth() + c.m)) out.push(d.getTime());
+    return { ticks: out, unit: "m" };
+  }
+
+  function tickLabel(t, unit, first) {
+    var d = new Date(t);
+    if (unit === "h") {
+      if (d.getHours() === 0) return d.getDate() + " " + MONTHS[d.getMonth()];
+      return String(d.getHours()).padStart(2, "0") + ":00";
+    }
+    if (unit === "d") return d.getDate() + " " + MONTHS[d.getMonth()];
+    if (d.getMonth() === 0 || first) return MONTHS[d.getMonth()] + " " + d.getFullYear();
+    return MONTHS[d.getMonth()];
+  }
+
+  function nearest(xs, target) {
+    var lo = 0, hi = xs.length - 1;
+    while (hi - lo > 1) {
+      var mid = (lo + hi) >> 1;
+      if (xs[mid] < target) lo = mid; else hi = mid;
+    }
+    return Math.abs(xs[lo] - target) <= Math.abs(xs[hi] - target) ? lo : hi;
+  }
+
+  /**
+   * cfg.series: [{ name, label (krótka etykieta na końcu linii), color: 'var(--series-1)', dash, area }]
+   * data: { x: [ms...], ys: [[...], [...]] }   (null = brak wartości)
+   * cfg.fmtTick(v, step), cfg.fmtValue(v), cfg.title(ms), cfg.extra(i, data) -> [{ name, text, cls }]
+   */
+  function line(root, cfg) {
+    var data = { x: [], ys: [] };
+    var tooltip = html("div", "tooltip", null);
+    tooltip.setAttribute("aria-hidden", "true");
+    var state = null;
+    var active = -1;
+
+    function render() {
+      root.textContent = "";
+      root.appendChild(tooltip);
+      var W = root.clientWidth;
+      var H = root.clientHeight || 300;
+      var n = data.x.length;
+      if (!W || !n) return;
+
+      var vals = [];
+      data.ys.forEach(function (ys) { ys.forEach(function (v) { if (v != null) vals.push(v); }); });
+      var ys = yScale(Math.min.apply(null, vals), Math.max.apply(null, vals), Math.max(3, Math.round(H / 65)));
+      var labels = ys.ticks.map(function (v) { return cfg.fmtTick(v, ys.step); });
+      var labelW = Math.max.apply(null, labels.map(function (s) { return s.length; })) * 6.4;
+
+      var wide = cfg.endLabels && W >= 640;
+      var m = { t: 12, r: wide ? 112 : 12, b: 28, l: Math.ceil(labelW) + 14 };
+      var iw = Math.max(W - m.l - m.r, 10);
+      var ih = Math.max(H - m.t - m.b, 10);
+
+      var t0 = data.x[0], t1 = data.x[n - 1];
+      if (t0 === t1) { t0 -= 12 * HOUR; t1 += 12 * HOUR; }
+      var sx = function (t) { return m.l + ((t - t0) / (t1 - t0)) * iw; };
+      var sy = function (v) { return m.t + ih - ((v - ys.lo) / (ys.hi - ys.lo)) * ih; };
+
+      var root_svg = svg("svg", { viewBox: "0 0 " + W + " " + H, tabindex: "0", focusable: "true" });
+      root.insertBefore(root_svg, tooltip);
+
+      var grid = svg("g", { "class": "grid" }, root_svg);
+      var axis = svg("g", { "class": "axis" }, root_svg);
+      ys.ticks.forEach(function (v, i) {
+        var y = Math.round(sy(v)) + 0.5;
+        svg("line", { x1: m.l, x2: m.l + iw, y1: y, y2: y }, grid);
+        var t = svg("text", { x: m.l - 8, y: y + 4, "text-anchor": "end" }, axis);
+        t.textContent = labels[i];
+      });
+      var tt = timeTicks(t0, t1, Math.max(2, Math.floor(iw / (W < 640 ? 72 : 90))));
+      tt.ticks.forEach(function (t, i) {
+        var x = sx(t);
+        if (x < m.l - 1 || x > m.l + iw + 1) return;
+        var txt = svg("text", { x: x, y: m.t + ih + 18, "text-anchor": "middle" }, axis);
+        txt.textContent = tickLabel(t, tt.unit, i === 0);
+      });
+
+      var seriesG = svg("g", { "class": "series" }, root_svg);
+      var ends = [];
+      cfg.series.forEach(function (s, si) {
+        var values = data.ys[si];
+        var d = "", area = "", open = false, firstX = null, lastX = null, lastV = null;
+        for (var i = 0; i < n; i++) {
+          var v = values[i];
+          if (v == null) {
+            if (open && s.area) area += "L" + lastX.toFixed(1) + "," + (m.t + ih) + "L" + firstX.toFixed(1) + "," + (m.t + ih) + "Z";
+            open = false;
+            continue;
+          }
+          var x = sx(data.x[i]), y = sy(v);
+          if (!open) {
+            d += "M" + x.toFixed(1) + "," + y.toFixed(1);
+            if (s.area) area += "M" + x.toFixed(1) + "," + y.toFixed(1);
+            firstX = x;
+            open = true;
+          } else {
+            d += "L" + x.toFixed(1) + "," + y.toFixed(1);
+            if (s.area) area += "L" + x.toFixed(1) + "," + y.toFixed(1);
+          }
+          lastX = x; lastV = v;
+        }
+        if (open && s.area) area += "L" + lastX.toFixed(1) + "," + (m.t + ih) + "L" + firstX.toFixed(1) + "," + (m.t + ih) + "Z";
+        if (s.area && area) {
+          var a = svg("path", { "class": "area", d: area }, seriesG);
+          a.style.fill = s.color;
+        }
+        var p = svg("path", { "class": "line", d: d }, seriesG);
+        p.style.stroke = s.color;
+        if (s.dash) p.setAttribute("stroke-dasharray", "5 4");
+        if (n === 1 && lastV != null) {
+          var c = svg("circle", { "class": "single-dot", cx: sx(data.x[0]), cy: sy(lastV), r: 4 }, seriesG);
+          c.style.fill = s.color;
+        }
+        if (lastV != null) ends.push({ y: sy(lastV), text: s.label || s.name, muted: !!s.dash });
+      });
+
+      if (wide && ends.length) {
+        ends.sort(function (a, b) { return a.y - b.y; });
+        for (var k = 1; k < ends.length; k++) {
+          if (ends[k].y - ends[k - 1].y < 14) ends[k].y = ends[k - 1].y + 14;
+        }
+        ends.forEach(function (e) {
+          var t = svg("text", { "class": "end-label" + (e.muted ? " muted" : ""), x: m.l + iw + 8, y: e.y + 4 }, root_svg);
+          t.textContent = e.text;
+        });
+      }
+
+      var hover = svg("g", { "class": "hover", visibility: "hidden" }, root_svg);
+      var cross = svg("line", { "class": "crosshair", y1: m.t, y2: m.t + ih }, hover);
+      var dots = cfg.series.map(function (s) {
+        var c = svg("circle", { "class": "hover-dot", r: 4.5 }, hover);
+        c.style.fill = s.color;
+        return c;
+      });
+      var hit = svg("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent" }, root_svg);
+      var xs = data.x.map(sx);
+      state = { sx: sx, sy: sy, xs: xs, hover: hover, cross: cross, dots: dots, m: m, iw: iw, W: W };
+
+      function fromEvent(ev) {
+        var rect = root_svg.getBoundingClientRect();
+        var x = ((ev.clientX - rect.left) / rect.width) * W;
+        show(nearest(xs, x));
+      }
+      hit.addEventListener("pointermove", fromEvent);
+      hit.addEventListener("pointerdown", fromEvent);
+      hit.addEventListener("pointerleave", hide);
+      root_svg.addEventListener("focus", function () { show(active >= 0 ? active : n - 1); });
+      root_svg.addEventListener("blur", hide);
+      root_svg.addEventListener("keydown", function (ev) {
+        var i = active < 0 ? n - 1 : active;
+        if (ev.key === "ArrowLeft") i = Math.max(0, i - 1);
+        else if (ev.key === "ArrowRight") i = Math.min(n - 1, i + 1);
+        else if (ev.key === "Home") i = 0;
+        else if (ev.key === "End") i = n - 1;
+        else if (ev.key === "Escape") { hide(); return; }
+        else return;
+        ev.preventDefault();
+        show(i);
+      });
+      if (active >= n) active = -1;
+    }
+
+    function show(i) {
+      if (!state || i < 0) return;
+      active = i;
+      var x = state.xs[i];
+      state.hover.setAttribute("visibility", "visible");
+      state.cross.setAttribute("x1", x);
+      state.cross.setAttribute("x2", x);
+      cfg.series.forEach(function (s, si) {
+        var v = data.ys[si][i];
+        var dot = state.dots[si];
+        if (v == null) { dot.setAttribute("visibility", "hidden"); return; }
+        dot.setAttribute("visibility", "visible");
+        dot.setAttribute("cx", x);
+        dot.setAttribute("cy", state.sy(v));
+      });
+
+      tooltip.textContent = "";
+      html("div", "tt-title", tooltip, cfg.title(data.x[i]));
+      cfg.series.forEach(function (s, si) {
+        var v = data.ys[si][i];
+        if (v == null) return;
+        var row = html("div", "tt-row", tooltip);
+        var name = html("span", "tt-name", row);
+        var key = html("i", "tt-key" + (s.dash ? " dashed" : ""), name);
+        key.style.borderTopColor = s.color;
+        name.appendChild(document.createTextNode(s.name));
+        html("strong", "", row, cfg.fmtValue(v));
+      });
+      (cfg.extra ? cfg.extra(i, data) : []).forEach(function (e) {
+        var row = html("div", "tt-row", tooltip);
+        html("span", "tt-name", row, e.name);
+        html("strong", e.cls || "", row, e.text);
+      });
+      tooltip.classList.add("is-visible");
+      var tw = tooltip.offsetWidth;
+      var left = x + 14;
+      if (left + tw > state.m.l + state.iw) left = x - 14 - tw;  // nie zasłaniaj etykiet na końcu linii
+      tooltip.style.transform = "translate(" + Math.max(0, left) + "px, " + (state.m.t + 4) + "px)";
+    }
+
+    function hide() {
+      active = -1;
+      if (state) state.hover.setAttribute("visibility", "hidden");
+      tooltip.classList.remove("is-visible");
+    }
+
+    var lastW = 0;
+    if (window.ResizeObserver) {
+      new ResizeObserver(function () {
+        if (root.clientWidth !== lastW) { lastW = root.clientWidth; render(); }
+      }).observe(root);
+    } else {
+      window.addEventListener("resize", render);
+    }
+
+    return {
+      update: function (next) { data = next; active = -1; render(); }
+    };
+  }
+
+  window.StChart = { line: line, MONTHS: MONTHS };
+})();

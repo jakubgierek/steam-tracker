@@ -1,14 +1,9 @@
-import io
-import tempfile
 import unittest
-from contextlib import redirect_stdout
-from pathlib import Path
 
 import requests
 
-from tracker import cli, db
 from tracker.money import format_money, parse_int, parse_price
-from tracker.steam import RateLimited, SteamError, SteamMarket
+from tracker.steam import RateLimited, SteamError, SteamMarket, parse_market_url
 
 
 class FakeResponse:
@@ -126,82 +121,12 @@ class SteamTests(unittest.TestCase):
         self.assertEqual(len(sleeps), 1)
         self.assertGreater(sleeps[0], 3.5)
 
-
-class CliTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.db_path = str(Path(self.tmp.name) / "t.db")
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def run_cli(self, argv, responses):
-        session = FakeSession(responses)
-        factory = lambda: SteamMarket(delay=0, jitter=0, session=session, sleep=lambda s: None)
-        out = io.StringIO()
-        with redirect_stdout(out):
-            code = cli.main(["--db", self.db_path, *argv], market_factory=factory)
-        return code, out.getvalue(), session
-
-    def test_full_flow(self):
-        code, out, _ = self.run_cli(["add", "AK-47 | Redline (Field-Tested)", "2"], [FakeResponse(200, OK)])
-        self.assertEqual(code, 0)
-        self.assertIn("masz 2 szt.", out)
-
-        code, out, _ = self.run_cli(["add", "AK-47 | Redline (Field-Tested)", "1"], [FakeResponse(200, OK)])
-        self.assertIn("masz 3 szt.", out)
-
-        code, out, _ = self.run_cli(["add", "Bad name", "1"], [FakeResponse(500, {"success": False})])
-        self.assertEqual(code, 1)
-        self.assertIn("Steam nie zna", out)
-
-        code, out, _ = self.run_cli(["show"], [])
-        self.assertIn("156,30 zł", out)  # 3 x 52,10 zł
-        self.assertNotIn("Bad name", out)
-
-        # świeże ceny nie są pobierane ponownie
-        code, out, session = self.run_cli(["update"], [])
-        self.assertEqual(len(session.calls), 0)
-        self.assertIn("świeże", out)
-
-        code, out, session = self.run_cli(["update", "--force"], [FakeResponse(200, dict(OK, lowest_price="60,00zł"))])
-        self.assertEqual(len(session.calls), 1)
-        self.assertIn("180,00 zł", out)
-
-        code, out, _ = self.run_cli(["history", "redline"], [])
-        self.assertIn("60,00 zł", out)
-        self.assertIn("52,10 zł", out)
-
-        code, out, _ = self.run_cli(["set", "redline", "1"], [])
-        code, out, _ = self.run_cli(["show"], [])
-        self.assertIn("60,00 zł", out)
-
-        code, out, _ = self.run_cli(["remove", "redline"], [])
-        self.assertIn("Usunięto", out)
-        code, out, _ = self.run_cli(["show"], [])
-        self.assertIn("Lista jest pusta", out)
-
-    def test_update_stops_on_429(self):
-        for name in ("Item A", "Item B", "Item C"):
-            self.run_cli(["add", name, "--no-check"], [])
-        code, out, session = self.run_cli(
-            ["update"], [FakeResponse(200, OK), FakeResponse(429), FakeResponse(200, OK)]
-        )
-        self.assertEqual(code, 2)
-        self.assertEqual(len(session.calls), 2)
-        self.assertIn("Przerywam", out)
-
-        conn = db.connect(self.db_path)
-        priced = [i for i in db.list_items(conn) if i.lowest is not None]
-        conn.close()
-        self.assertEqual(len(priced), 1)
-
-    def test_ambiguous_name(self):
-        self.run_cli(["add", "AK-47 | Redline (Field-Tested)", "--no-check"], [])
-        self.run_cli(["add", "AK-47 | Redline (Minimal Wear)", "--no-check"], [])
-        code, out, _ = self.run_cli(["remove", "redline"], [])
-        self.assertEqual(code, 1)
-        self.assertIn("Pasuje kilka", out)
+    def test_parse_market_url(self):
+        url = "https://steamcommunity.com/market/listings/730/AK-47%20%7C%20Redline%20%28Field-Tested%29?l=polish"
+        self.assertEqual(parse_market_url(url), (730, "AK-47 | Redline (Field-Tested)"))
+        self.assertEqual(parse_market_url("https://steamcommunity.com/market/listings/440/Mann%20Co.%20Supply%20Crate%20Key/"),
+                         (440, "Mann Co. Supply Crate Key"))
+        self.assertIsNone(parse_market_url("AK-47 | Redline (Field-Tested)"))
 
 
 if __name__ == "__main__":

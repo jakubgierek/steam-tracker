@@ -1,0 +1,14 @@
+[Unit]
+Description=Steam Tracker - kopia zapasowa bazy
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@DIR@
+EnvironmentFile=-/etc/steam-tracker.env
+ExecStart=@DIR@/.venv/bin/python -m tracker backup --keep 14
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=@DIR@/data

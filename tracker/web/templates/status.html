@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}Status · Steam Tracker{% endblock %}
+{% block content %}
+{% set w = worker %}
+<h1>Status pobierania</h1>
+<section class="tiles" aria-label="Stan workera">
+  <div class="tile">
+    <div class="tile-label">Worker</div>
+    <div class="tile-value">{% if not w.alive %}<span class="neg">✕ nie działa</span>{% elif w.paused %}<span class="warn">❚❚ pauza</span>{% else %}<span class="pos">● działa</span>{% endif %}</div>
+    <div class="tile-sub">ostatni sygnał {{ w.heartbeat | ago }}</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Tempo</div>
+    <div class="tile-value">co {{ w.interval | round | int }} s</div>
+    <div class="tile-sub">~{{ w.per_day | num(0) }} zapytań na dobę{% if w.slowdown > 1 %} · zwolnione ×{{ w.slowdown | num }} po blokadzie{% endif %}</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Śledzone przedmioty</div>
+    <div class="tile-value">{{ w.tracked }}</div>
+    <div class="tile-sub">pełny obieg co ok. {{ w.cycle_hours | num(0) }} h</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Wiek cen</div>
+    <div class="tile-value">{% if w.avg_age_hours is not none %}{{ w.avg_age_hours | num }} h{% else %}—{% endif %}</div>
+    <div class="tile-sub">średnio · najstarsza {% if w.max_age_hours is not none %}{{ w.max_age_hours | num(0) }} h{% else %}—{% endif %}</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Ostatnie 24 h</div>
+    <div class="tile-value">{{ w.requests_24h }}</div>
+    <div class="tile-sub">ok {{ w.counts_24h.get('ok', 0) }} · błędy {{ w.counts_24h.get('error', 0) }} · 429: {{ w.counts_24h.get('ratelimited', 0) }}</div>
+  </div>
+</section>
+
+{% if w.paused %}
+<p class="alert">Pauza do {{ w.paused_until | dt }} — {% if w.counts_24h.get('ratelimited') %}Steam zgłosił za dużo zapytań (429). Pytanie w trakcie blokady tylko ją przedłuża, więc worker czeka.{% else %}kilka błędów połączenia z rzędu.{% endif %}</p>
+{% endif %}
+{% if not w.alive %}
+<p class="alert">Worker nie daje znaku życia. Na serwerze: <code>sudo systemctl status steam-tracker-worker</code> i <code>journalctl -u steam-tracker-worker -n 50</code>.</p>
+{% endif %}
+
+<p class="muted">Bez ceny: {{ w.never }} · cena starsza niż 24 h: {{ w.stale }} · ostatnie zapytanie {{ w.last_request | ago }}{% if w.last_ratelimit %} · ostatnie 429: {{ w.last_ratelimit | dt }}{% endif %}.
+Przedmiot jest odpytywany najczęściej co {{ w.min_age_hours | num(0) }} h; droższe pozycje mają pierwszeństwo.</p>
+
+{% if w.errors %}
+<section class="card">
+  <h2>Przedmioty z problemem ({{ w.errors | length }})</h2>
+  <div class="table-scroll">
+    <table class="data">
+      <thead><tr><th>Przedmiot</th><th>Problem</th><th class="num">Próby</th><th>Następna próba</th></tr></thead>
+      <tbody>
+      {% for p in w.errors[:100] %}
+        <tr>
+          <td><a href="/item/{{ p.item.id }}">{{ p.item.name }}</a></td>
+          <td>{{ p.item.last_error or '—' }}</td>
+          <td class="num">{{ p.item.fail_count }}</td>
+          <td>{{ p.item.next_try_at | ago if p.item.next_try_at else '—' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>Ostatnie zapytania</h2>
+  {% if log %}
+  <div class="table-scroll">
+    <table class="data">
+      <thead><tr><th>Czas</th><th>Przedmiot</th><th>Wynik</th></tr></thead>
+      <tbody>
+      {% for r in log %}
+        <tr>
+          <td class="muted">{{ r.ts | dt('%d.%m %H:%M:%S') }}</td>
+          <td>{% if r.item_id %}<a href="/item/{{ r.item_id }}">{{ r.name or ('#' ~ r.item_id) }}</a>{% else %}—{% endif %}</td>
+          <td>
+            {% if r.outcome == 'ok' %}<span class="pos">✓ ok</span>
+            {% elif r.outcome == 'not_found' %}<span class="warn">? nie ma na Steamie</span>
+            {% elif r.outcome == 'ratelimited' %}<span class="neg">✕ 429 — za dużo zapytań</span>
+            {% else %}<span class="neg">✕ błąd</span>{% endif %}
+            {% if r.detail %}<span class="muted small"> {{ r.detail }}</span>{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Jeszcze nic nie pobrano.</p>
+  {% endif %}
+</section>
+{% endblock %}
