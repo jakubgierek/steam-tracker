@@ -30,6 +30,7 @@
   <form method="post" action="/import" class="form-actions">
     <textarea name="text" hidden>{{ text }}</textarea>
     <input type="hidden" name="confirm" value="1">
+    {% if force %}<input type="hidden" name="force" value="1">{% endif %}
     <button class="btn" type="submit">Importuj</button>
     <a class="btn btn-ghost" href="/import">Anuluj</a>
   </form>
@@ -48,7 +49,7 @@ https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2
 Dreams &amp; Nightmares Case;10;7,50;2026-12-01;sprzedaż
 Kilowatt Case</pre>
   <ul class="muted small">
-    <li><strong>nazwa</strong> — dokładnie jak na rynku Steam (po angielsku) albo link do przedmiotu,</li>
+    <li><strong>nazwa</strong> — jak na rynku Steam (po angielsku; wielkość liter nie ma znaczenia, poprawi się sama) albo link do przedmiotu,</li>
     <li><strong>ilość</strong> i <strong>cena</strong> za sztukę — razem albo wcale; sama nazwa = tylko obserwowanie ceny,</li>
     <li><strong>data</strong> — RRRR-MM-DD albo DD.MM.RRRR; pusta = dzisiaj,</li>
     <li><strong>typ</strong> — pusty/kupno albo sprzedaż. Nagłówek jest opcjonalny.</li>
@@ -56,6 +57,7 @@ Kilowatt Case</pre>
   <form method="post" action="/import" enctype="multipart/form-data" class="form">
     <label>Plik CSV<input type="file" name="file" accept=".csv,.txt,text/csv"></label>
     <label>…albo wklej wiersze tutaj<textarea name="text" rows="8" spellcheck="false" placeholder="AK-47 | Redline (Field-Tested);2;52,10;2026-11-03">{{ text }}</textarea></label>
+    {% if errors %}<label class="check"><input type="checkbox" name="force" value="1" {% if force %}checked{% endif %}> Dodaj też nazwy spoza katalogu</label>{% endif %}
     <button class="btn" type="submit">Sprawdź</button>
   </form>
   {% endif %}

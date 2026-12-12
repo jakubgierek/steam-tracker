@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_TZ = "Europe/Warsaw"
 
 SCHEMA = """
@@ -74,6 +74,16 @@ CREATE TABLE IF NOT EXISTS fetch_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_fetch_log_ts ON fetch_log (ts);
+
+CREATE TABLE IF NOT EXISTS catalog (
+    name        TEXT PRIMARY KEY,   -- market_hash_name, dokładnie jak na rynku Steam
+    name_lower  TEXT NOT NULL,
+    search      TEXT NOT NULL,      -- tekst do wyszukiwania (małe litery, skróty stanów itd.)
+    kind        TEXT,
+    image       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_lower ON catalog (name_lower);
 """
 
 
@@ -356,6 +366,38 @@ def ensure_item(conn: sqlite3.Connection, name: str, appid: int = 730, commit: b
     return conn.execute(
         "SELECT id FROM items WHERE appid = ? AND market_hash_name = ?", (appid, name)
     ).fetchone()["id"]
+
+
+def rename_item(conn: sqlite3.Connection, item_id: int, new_name: str, appid: int | None = None) -> int:
+    """Zmienia nazwę przedmiotu. Jeśli przedmiot o nowej nazwie już jest, łączy oba w jeden
+    (transakcje i historia cen przechodzą do niego). Zwraca id przedmiotu po zmianie."""
+    row = conn.execute("SELECT appid FROM items WHERE id = ?", (item_id,)).fetchone()
+    if row is None:
+        raise ItemNotFound(str(item_id))
+    appid = appid if appid is not None else row["appid"]
+    other = conn.execute(
+        "SELECT id FROM items WHERE appid = ? AND market_hash_name = ?", (appid, new_name)
+    ).fetchone()
+    with conn:
+        if other is not None and other["id"] != item_id:
+            target = other["id"]
+            for table in ("transactions", "prices", "fetch_log"):
+                conn.execute(f"UPDATE {table} SET item_id = ? WHERE item_id = ?", (target, item_id))
+            conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+            conn.execute(
+                "UPDATE items SET force_refresh = 1, next_try_at = NULL, status = 'ok', fail_count = 0, "
+                "last_error = NULL WHERE id = ?",
+                (target,),
+            )
+        else:
+            target = item_id
+            conn.execute(
+                "UPDATE items SET market_hash_name = ?, appid = ?, status = 'ok', fail_count = 0, next_try_at = NULL, "
+                "last_error = NULL, force_refresh = 1 WHERE id = ?",
+                (new_name, appid, item_id),
+            )
+        bump_revision(conn)
+    return target
 
 
 def remove_item(conn: sqlite3.Connection, item_id: int) -> None:

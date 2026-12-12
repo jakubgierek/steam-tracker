@@ -41,6 +41,19 @@
 <p class="muted">Bez ceny: {{ w.never }} · cena starsza niż 24 h: {{ w.stale }} · ostatnie zapytanie {{ w.last_request | ago }}{% if w.last_ratelimit %} · ostatnie 429: {{ w.last_ratelimit | dt }}{% endif %}.
 Przedmiot jest odpytywany najczęściej co {{ w.min_age_hours | num(0) }} h; droższe pozycje mają pierwszeństwo.</p>
 
+{% set ci = catalog_info() %}
+<section class="card">
+  <div class="card-head">
+    <h2>Katalog przedmiotów</h2>
+    <form method="post" action="/catalog/refresh"><button class="btn btn-ghost" type="submit">Pobierz katalog teraz</button></form>
+  </div>
+  <p class="muted">
+    {% if ci.count %}{{ ci.count | num(0) }} przedmiotów CS2 do podpowiedzi nazw · aktualizacja {{ ci.updated_at | ago }}. Worker odświeża katalog raz w tygodniu (źródło: ByMykel/CSGO-API, nie liczy się do limitu Steama).
+    {% else %}Katalog jeszcze nie jest pobrany — worker pobierze go automatycznie w ciągu minuty od startu.{% endif %}
+  </p>
+  {% if ci.error %}<p class="alert">Ostatnia próba pobrania nie udała się: {{ ci.error }}</p>{% endif %}
+</section>
+
 {% if w.errors %}
 <section class="card">
   <h2>Przedmioty z problemem ({{ w.errors | length }})</h2>

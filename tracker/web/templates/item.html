@@ -3,15 +3,30 @@
 {% block content %}
 <p class="crumbs"><a href="/">← Portfel</a></p>
 <div class="item-head">
-  <h1>{{ item.name }}</h1>
+  <div class="item-title">
+    {% if entry and entry.image %}<img class="item-img" src="{{ entry.image | thumb(128) }}" alt="" width="96" height="72" onerror="this.remove()">{% endif %}
+    <div>
+      <h1>{{ item.name }}</h1>
+      {% if entry and entry.kind %}<p class="muted small">{{ entry.kind }}</p>{% endif %}
+    </div>
+  </div>
   <div class="item-actions">
     <a class="btn btn-ghost" href="{{ listing_url(item) }}" target="_blank" rel="noopener noreferrer">Na rynku Steam ↗</a>
     <form method="post" action="/item/{{ item.id }}/refresh"><button class="btn btn-ghost" type="submit">Pobierz cenę teraz</button></form>
   </div>
 </div>
 
-{% if item.status == 'not_found' %}
-<p class="alert">Steam nie zna przedmiotu o tej nazwie. Sprawdź pisownię (po angielsku, ze stanem w nawiasie) — najlepiej usuń go i dodaj ponownie, wklejając link z rynku.</p>
+{% if not entry and catalog_loaded and item.appid == 730 %}
+<div class="alert">
+  <p>Tej nazwy nie ma w katalogu przedmiotów Steam{% if item.status == 'not_found' %}, a Steam jej nie rozpoznaje{% endif %}. Popraw ją niżej{% if suggestions %} albo wybierz jedną z podpowiedzi{% endif %}.</p>
+  {% if suggestions %}
+  <form method="post" action="/item/{{ item.id }}/rename" class="chips">
+    {% for s in suggestions %}<button type="submit" name="name" value="{{ s }}" class="chip">{{ s }}</button>{% endfor %}
+  </form>
+  {% endif %}
+</div>
+{% elif item.status == 'not_found' %}
+<p class="alert">Steam nie zna przedmiotu o tej nazwie. Popraw nazwę niżej („Zmień nazwę”).</p>
 {% elif item.fail_count %}
 <p class="alert">Ostatnie pobranie się nie udało ({{ item.last_error }}). Kolejna próba {{ item.next_try_at | ago }}.</p>
 {% endif %}
@@ -122,6 +137,25 @@
     </form>
   </section>
 </div>
+
+<section class="card narrow" aria-labelledby="rename-title" id="rename">
+  <h2 id="rename-title">Zmień nazwę</h2>
+  {% if rename_error %}<p class="alert" role="alert">{{ rename_error }}</p>{% endif %}
+  <form method="post" action="/item/{{ item.id }}/rename" class="form">
+    <div class="combo" data-combo>
+      <input id="rename-input" name="name" required value="{{ rename_form.name or '' }}" autocomplete="off"
+             role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="rename-list"
+             aria-label="Nowa nazwa" placeholder="Zacznij pisać i wybierz z podpowiedzi">
+      <ul id="rename-list" class="combo-list" role="listbox" hidden></ul>
+    </div>
+    {% if rename_form.suggestions %}
+    <div class="chips">{% for s in rename_form.suggestions %}<button type="button" class="chip" data-fill="#rename-input" data-value="{{ s }}">{{ s }}</button>{% endfor %}</div>
+    {% endif %}
+    {% if rename_error %}<label class="check"><input type="checkbox" name="force" value="1"> Zmień mimo to (nazwy nie ma w katalogu)</label>{% endif %}
+    <p class="muted small">Jeśli przedmiot o nowej nazwie już masz, oba połączą się w jeden (transakcje i historia cen razem).</p>
+    <button class="btn btn-ghost" type="submit">Zmień nazwę</button>
+  </form>
+</section>
 
 <section class="danger-zone">
   <form method="post" action="/item/{{ item.id }}/delete" data-confirm="Usunąć „{{ item.name }}” razem z transakcjami i historią cen? Tego nie da się cofnąć.">

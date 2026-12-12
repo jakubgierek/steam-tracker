@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .. import __version__, db, importer, portfolio
+from .. import __version__, catalog, db, importer, portfolio
 from ..money import _SYMBOLS, format_money
 from ..worker import WorkerConfig, status as worker_status
 
@@ -31,6 +31,8 @@ MESSAGES = {
     "tx_deleted": "Usunięto transakcję.",
     "item_deleted": "Usunięto przedmiot.",
     "refresh": "Cena zostanie pobrana przy najbliższym zapytaniu workera.",
+    "renamed": "Zmieniono nazwę — cena zostanie pobrana przy najbliższym zapytaniu workera.",
+    "catalog": "Worker pobierze katalog przedmiotów w ciągu minuty.",
 }
 
 
@@ -104,9 +106,13 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
     def listing_url(item):
         return f"https://steamcommunity.com/market/listings/{item.appid}/{quote(item.name, safe='')}"
 
+    def thumb(image, size=64):
+        # obrazki z CDN Steama: przyrostek /NNfxNNf daje mniejszą wersję
+        return f"{image}/{size}fx{size}f" if image else None
+
     env = templates.env
     env.filters.update(zl=zl, zl_signed=zl_signed, pct=pct, sign=sign_class, dt=local_dt, ago=ago,
-                       pl_date=pl_date, num=num)
+                       pl_date=pl_date, num=num, thumb=thumb)
     env.globals.update(currency=currency, symbol=symbol, listing_url=listing_url, version=__version__)
 
     # ---------- pomocnicze ----------
@@ -122,7 +128,15 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             conn.close()
         ctx["msg"] = MESSAGES.get(request.query_params.get("msg", ""))
         ctx["today"] = db.today(tz)
+        ctx.setdefault("catalog_info", cat_info)
         return templates.TemplateResponse(request, name, ctx, status_code=status_code)
+
+    def cat_info() -> dict:
+        conn = connect()
+        try:
+            return catalog.info(conn)
+        finally:
+            conn.close()
 
     def redirect(url: str) -> RedirectResponse:
         return RedirectResponse(url, status_code=303)
@@ -159,6 +173,8 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             items = portfolio.positions(conn)
             summary = portfolio.summarize(items)
             points = series(conn)
+            entries = catalog.lookup_many(conn, [p.item.name for p in items])
+            catalog_loaded = catalog.count(conn) > 0
         finally:
             conn.close()
         items.sort(key=lambda p: (-(p.value or 0), p.item.name.lower()))
@@ -168,7 +184,8 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             change = (b["v"] - b["i"]) - (a["v"] - a["i"])
         return render(request, "index.html", {
             "items": items, "summary": summary, "series": points, "change": change,
-            "closed_count": sum(1 for p in items if p.closed),
+            "closed_count": sum(1 for p in items if p.closed), "entries": entries,
+            "catalog_loaded": catalog_loaded,
         })
 
     @app.get("/item/{item_id}", response_class=HTMLResponse)
@@ -176,7 +193,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         return item_view(request, item_id)
 
     def item_view(request: Request, item_id: int, error: str | None = None, form: dict | None = None,
-                  status_code: int = 200):
+                  status_code: int = 200, rename_error: str | None = None, rename_form: dict | None = None):
         conn = connect()
         try:
             pos = portfolio.position(conn, item_id)
@@ -184,13 +201,43 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
                 return render(request, "not_found.html", {}, status_code=404)
             txs = db.list_transactions(conn, item_id)
             history = list(reversed(db.price_history(conn, item_id)))
+            entry = catalog.lookup_many(conn, [pos.item.name]).get(pos.item.name)
+            suggestions = []
+            if entry is None and pos.item.appid == catalog.CATALOG_APPID and catalog.count(conn):
+                suggestions = catalog.did_you_mean(conn, pos.item.name)
+            catalog_loaded = catalog.count(conn) > 0
         finally:
             conn.close()
         prices = [{"t": r["fetched_at"], "m": r["median"], "l": r["lowest"], "n": r["volume"]} for r in history]
         return render(request, "item.html", {
             "pos": pos, "item": pos.item, "txs": list(reversed(txs)), "prices": prices,
             "error": error, "form": form or {"kind": "buy", "date": db.today(tz)},
+            "entry": entry, "suggestions": suggestions, "catalog_loaded": catalog_loaded,
+            "rename_error": rename_error, "rename_form": rename_form or {},
         }, status_code=status_code)
+
+    @app.post("/item/{item_id}/rename")
+    def rename(request: Request, item_id: int, name: str = Form(""), force: str = Form("")):
+        conn = connect()
+        try:
+            item = db.get_item(conn, item_id)
+            if item is None:
+                return render(request, "not_found.html", {}, status_code=404)
+            try:
+                appid, new_name = importer.parse_name(name, item.appid)
+            except importer.InputError as err:
+                conn.close()
+                return item_view(request, item_id, rename_error=str(err), rename_form={"name": name},
+                                 status_code=400)
+            res = catalog.resolve(conn, new_name, appid)
+            if res.name is None and not force:
+                conn.close()
+                return item_view(request, item_id, rename_error=_unknown_name(new_name, res.suggestions),
+                                 rename_form={"name": name, "suggestions": res.suggestions}, status_code=400)
+            target = db.rename_item(conn, item_id, res.name or new_name, appid)
+        finally:
+            conn.close()
+        return redirect(f"/item/{target}?msg=renamed")
 
     @app.post("/item/{item_id}/tx")
     def add_tx(request: Request, item_id: int, kind: str = Form("buy"), quantity: str = Form(""),
@@ -294,7 +341,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
 
     @app.post("/add")
     def add(request: Request, name: str = Form(""), quantity: str = Form(""), price: str = Form(""),
-            date: str = Form(""), note: str = Form(""), watch: str = Form("")):
+            date: str = Form(""), note: str = Form(""), watch: str = Form(""), force: str = Form("")):
         form = {"name": name, "quantity": quantity, "price": price, "date": date, "note": note, "watch": watch}
         conn = connect()
         try:
@@ -303,7 +350,12 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
                 tx = None if watch else _parse_tx("buy", quantity, price, date, tz)
             except importer.InputError as err:
                 return render(request, "add.html", {"form": form, "error": str(err)}, status_code=400)
-            item_id = db.ensure_item(conn, item_name, appid)
+            res = catalog.resolve(conn, item_name, appid)
+            if res.name is None and not force:
+                form["suggestions"] = res.suggestions
+                return render(request, "add.html", {"form": form, "error": _unknown_name(item_name, res.suggestions),
+                                                    "unknown": True}, status_code=400)
+            item_id = db.ensure_item(conn, res.name or item_name, appid)
             if tx:
                 db.add_transaction(conn, item_id, "buy", tx["quantity"], tx["price"], tx["day"], note=note.strip())
         finally:
@@ -316,7 +368,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
 
     @app.post("/import", response_class=HTMLResponse)
     async def import_csv(request: Request, file: UploadFile | None = None, text: str = Form(""),
-                         confirm: str = Form("")):
+                         confirm: str = Form(""), force: str = Form("")):
         if file is not None and file.filename:
             raw = await file.read()
             try:
@@ -328,12 +380,15 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             rows, errors = importer.parse_csv(text, db.today(tz))
             if not rows and not errors:
                 errors = ["plik jest pusty"]
-            errors += importer.check_rows(conn, rows)
+            errors += importer.resolve_rows(conn, rows, allow_unknown=bool(force))
+            if not errors:
+                errors += importer.check_rows(conn, rows)
             if errors:
                 return render(request, "import.html", {"text": text, "errors": errors, "result": None,
-                                                       "preview": None}, status_code=400)
+                                                       "preview": None, "force": force}, status_code=400)
             if not confirm:
-                return render(request, "import.html", {"text": text, "errors": [], "result": None, "preview": rows})
+                return render(request, "import.html", {"text": text, "errors": [], "result": None, "preview": rows,
+                                                       "force": force})
             result = importer.apply_rows(conn, rows)
         finally:
             conn.close()
@@ -349,6 +404,26 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         return render(request, "status.html", {"log": log_rows, "config": config})
 
     # ---------- API ----------
+
+    @app.post("/catalog/refresh")
+    def catalog_refresh():
+        conn = connect()
+        try:
+            db.set_meta(conn, {"catalog_refresh_requested": 1})
+        finally:
+            conn.close()
+        return redirect("/status?msg=catalog")
+
+    @app.get("/api/suggest")
+    def api_suggest(q: str = "", limit: int = 12):
+        conn = connect()
+        try:
+            loaded = catalog.count(conn)
+            found = catalog.search(conn, q, max(1, min(limit, 30))) if loaded and len(q.strip()) >= 2 else []
+        finally:
+            conn.close()
+        return {"catalog": loaded, "items": [{"name": e.name, "kind": e.kind, "image": thumb(e.image)}
+                                             for e in found]}
 
     @app.get("/api/series")
     def api_series():
@@ -373,6 +448,15 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         return "ok"
 
     return app
+
+
+def _unknown_name(name: str, suggestions: list[str]) -> str:
+    text = f"Nie ma przedmiotu „{name}” w katalogu Steam."
+    if suggestions:
+        text += " Może chodziło o jeden z poniższych?"
+    else:
+        text += " Zacznij pisać nazwę i wybierz ją z podpowiedzi."
+    return text
 
 
 def _parse_tx(kind: str, quantity: str, price: str, day: str, tz: str) -> dict:

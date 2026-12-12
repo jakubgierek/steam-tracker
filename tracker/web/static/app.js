@@ -250,6 +250,139 @@
     updateCount();
   }
 
+  // ---------- podpowiedzi nazw (combobox) ----------
+
+  function combobox(root) {
+    var input = root.querySelector("input");
+    var list = root.querySelector("[role=listbox]");
+    var items = [];
+    var active = -1;
+    var timer = null;
+    var controller = null;
+    var lastQuery = null;
+
+    function close() {
+      list.hidden = true;
+      input.setAttribute("aria-expanded", "false");
+      input.removeAttribute("aria-activedescendant");
+      active = -1;
+    }
+
+    function setActive(i) {
+      var opts = list.querySelectorAll("[role=option]");
+      opts.forEach(function (o, k) { o.setAttribute("aria-selected", String(k === i)); });
+      active = i;
+      if (i >= 0 && opts[i]) {
+        input.setAttribute("aria-activedescendant", opts[i].id);
+        opts[i].scrollIntoView({ block: "nearest" });
+      } else {
+        input.removeAttribute("aria-activedescendant");
+      }
+    }
+
+    function choose(i) {
+      if (!items[i]) return;
+      input.value = items[i].name;
+      lastQuery = input.value;
+      close();
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    function render(data) {
+      list.textContent = "";
+      items = data.items || [];
+      if (!items.length) {
+        var li = document.createElement("li");
+        li.className = "combo-empty";
+        li.textContent = data.catalog ? "Brak pasujących przedmiotów" : "Katalog przedmiotów jeszcze się pobiera";
+        list.appendChild(li);
+      }
+      items.forEach(function (it, i) {
+        var li = document.createElement("li");
+        li.id = list.id + "-opt-" + i;
+        li.setAttribute("role", "option");
+        li.setAttribute("aria-selected", "false");
+        if (it.image) {
+          var img = document.createElement("img");
+          img.src = it.image;
+          img.alt = "";
+          img.width = 40;
+          img.height = 30;
+          img.loading = "lazy";
+          img.onerror = function () { img.style.visibility = "hidden"; };
+          li.appendChild(img);
+        } else {
+          var ph = document.createElement("span");
+          ph.className = "combo-noimg";
+          li.appendChild(ph);
+        }
+        var text = document.createElement("span");
+        text.className = "combo-name";
+        text.textContent = it.name;
+        li.appendChild(text);
+        if (it.kind) {
+          var kind = document.createElement("span");
+          kind.className = "combo-kind";
+          kind.textContent = it.kind;
+          li.appendChild(kind);
+        }
+        li.addEventListener("mousedown", function (ev) { ev.preventDefault(); choose(i); });
+        list.appendChild(li);
+      });
+      list.hidden = false;
+      input.setAttribute("aria-expanded", "true");
+      active = -1;
+    }
+
+    function query() {
+      var q = input.value.trim();
+      if (q === lastQuery) return;
+      lastQuery = q;
+      if (q.length < 2 || /^https?:/i.test(q)) { close(); return; }
+      if (controller) controller.abort();
+      controller = window.AbortController ? new AbortController() : null;
+      fetch("/api/suggest?q=" + encodeURIComponent(q), controller ? { signal: controller.signal } : {})
+        .then(function (r) { return r.json(); })
+        .then(function (data) { if (input.value.trim() === q) render(data); })
+        .catch(function () { /* przerwane albo brak sieci */ });
+    }
+
+    input.addEventListener("input", function () {
+      clearTimeout(timer);
+      timer = setTimeout(query, 120);
+    });
+    input.addEventListener("keydown", function (ev) {
+      var open = !list.hidden && items.length;
+      if (ev.key === "ArrowDown") {
+        if (list.hidden) { lastQuery = null; query(); return; }
+        ev.preventDefault();
+        setActive(Math.min(items.length - 1, active + 1));
+      } else if (ev.key === "ArrowUp" && open) {
+        ev.preventDefault();
+        setActive(Math.max(0, active - 1));
+      } else if (ev.key === "Enter" && open && active >= 0) {
+        ev.preventDefault();
+        choose(active);
+      } else if (ev.key === "Escape" && !list.hidden) {
+        ev.preventDefault();
+        close();
+      }
+    });
+    input.addEventListener("blur", function () { setTimeout(close, 100); });
+    input.addEventListener("focus", function () {
+      if (input.value.trim().length >= 2 && !items.length) { lastQuery = null; query(); }
+    });
+  }
+
+  document.querySelectorAll("[data-combo]").forEach(combobox);
+
+  document.addEventListener("click", function (ev) {
+    var chip = ev.target.closest && ev.target.closest("[data-fill]");
+    if (!chip) return;
+    var target = document.querySelector(chip.getAttribute("data-fill"));
+    if (target) { target.value = chip.getAttribute("data-value"); target.focus(); }
+  });
+
   // ---------- potwierdzenia ----------
 
   document.addEventListener("submit", function (ev) {

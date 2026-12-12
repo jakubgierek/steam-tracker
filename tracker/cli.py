@@ -15,7 +15,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import db, importer, portfolio
+from . import catalog, db, importer, portfolio
 from .money import format_money
 from .steam import SteamMarket
 from .worker import Worker, WorkerConfig, status
@@ -99,6 +99,19 @@ def print_positions(conn, currency: str, tz: str, show_all: bool) -> None:
 # ---------- komendy ----------
 
 
+def _resolve_or_report(conn, name: str, appid: int, force: bool) -> str | None:
+    res = catalog.resolve(conn, name, appid)
+    if res.name:
+        return res.name
+    if force:
+        return name
+    print(f"Nie ma „{name}” w katalogu przedmiotów Steam.", file=sys.stderr)
+    if res.suggestions:
+        print("Może chodziło o:\n  " + "\n  ".join(res.suggestions), file=sys.stderr)
+    print("Dodaj mimo to: --force", file=sys.stderr)
+    return None
+
+
 def cmd_buy_sell(args, conn, currency: str, tz: str) -> int:
     try:
         appid, name = importer.parse_name(args.name, args.appid)
@@ -127,6 +140,9 @@ def cmd_buy_sell(args, conn, currency: str, tz: str) -> int:
         print(f"Sprzedaż: {item.name} × {qty} po {format_money(price, currency)} ({day})")
         return EXIT_OK
 
+    name = _resolve_or_report(conn, name, appid, args.force)
+    if name is None:
+        return EXIT_ERROR
     item_id = db.ensure_item(conn, name, appid)
     db.add_transaction(conn, item_id, "buy", qty, price, day, note=args.note)
     print(f"Zakup: {name} × {qty} po {format_money(price, currency)} ({day})")
@@ -139,6 +155,9 @@ def cmd_watch(args, conn, *_):
         appid, name = importer.parse_name(args.name, args.appid)
     except importer.InputError as err:
         print(f"Błąd: {err}", file=sys.stderr)
+        return EXIT_ERROR
+    name = _resolve_or_report(conn, name, appid, args.force)
+    if name is None:
         return EXIT_ERROR
     db.ensure_item(conn, name, appid)
     print(f"Obserwowany: {name}")
@@ -159,6 +178,39 @@ def cmd_remove(args, conn, *_):
         return EXIT_ERROR
     db.remove_item(conn, item.id)
     print(f"Usunięto: {item.name}")
+    return EXIT_OK
+
+
+def cmd_rename(args, conn, *_):
+    try:
+        item = db.find_item(conn, args.old)
+        appid, new = importer.parse_name(args.new, None)
+    except (db.ItemNotFound, db.AmbiguousItem, importer.InputError) as err:
+        print(f"Błąd: {err}", file=sys.stderr)
+        return EXIT_ERROR
+    appid = appid or item.appid
+    new = _resolve_or_report(conn, new, appid, args.force)
+    if new is None:
+        return EXIT_ERROR
+    db.rename_item(conn, item.id, new, appid)
+    print(f"{item.name} -> {new}")
+    return EXIT_OK
+
+
+def cmd_catalog(args, conn, *_):
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+    try:
+        if args.from_dir:
+            n = catalog.load_from_dir(conn, args.from_dir)
+            for old, new in catalog.normalize_items(conn):
+                print(f"Poprawiono nazwę: {old} -> {new}")
+        else:
+            print("Pobieram katalog przedmiotów…")
+            n = catalog.refresh(conn, args.url)
+    except catalog.CatalogError as err:
+        print(f"Błąd: {err}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"Katalog: {n} przedmiotów")
     return EXIT_OK
 
 
@@ -203,7 +255,9 @@ def cmd_history(args, conn, currency: str, tz: str) -> int:
 def cmd_import(args, conn, currency: str, tz: str) -> int:
     text = Path(args.file).read_text(encoding="utf-8-sig")
     rows, errors = importer.parse_csv(text, db.today(tz))
-    errors += importer.check_rows(conn, rows)
+    errors += importer.resolve_rows(conn, rows, allow_unknown=args.force)
+    if not errors:
+        errors += importer.check_rows(conn, rows)
     if errors:
         print("Nic nie zaimportowano — popraw błędy:", file=sys.stderr)
         for e in errors:
@@ -216,7 +270,8 @@ def cmd_import(args, conn, currency: str, tz: str) -> int:
 
 
 def _worker_config(args, tz: str) -> WorkerConfig:
-    return WorkerConfig(interval=args.interval, min_age_hours=args.min_age, tz=tz)
+    return WorkerConfig(interval=args.interval, min_age_hours=args.min_age, tz=tz,
+                        catalog_url=env("CATALOG_URL", catalog.DEFAULT_URL))
 
 
 def cmd_update(args, conn, currency: str, tz: str) -> int:
@@ -329,10 +384,21 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--date", help="data RRRR-MM-DD albo DD.MM.RRRR (domyślnie dzisiaj)")
         p.add_argument("--note", help="notatka")
         p.add_argument("--appid", type=int, default=730, help="gra (730 = CS2, 440 = TF2, 570 = Dota 2)")
+        p.add_argument("--force", action="store_true", help="dodaj także nazwę spoza katalogu")
 
     p = sub.add_parser("watch", help="obserwuj cenę bez zakupu")
     p.add_argument("name")
     p.add_argument("--appid", type=int, default=730)
+    p.add_argument("--force", action="store_true", help="dodaj także nazwę spoza katalogu")
+
+    p = sub.add_parser("rename", help="zmień nazwę przedmiotu (łączy z istniejącym o tej nazwie)")
+    p.add_argument("old", help="obecna nazwa (wystarczy fragment)")
+    p.add_argument("new", help="nowa nazwa albo link z rynku")
+    p.add_argument("--force", action="store_true", help="także nazwa spoza katalogu")
+
+    p = sub.add_parser("catalog", help="pobierz katalog nazw przedmiotów CS2")
+    p.add_argument("--url", default=env("CATALOG_URL", catalog.DEFAULT_URL), help="adres plików katalogu")
+    p.add_argument("--from-dir", help="wczytaj z lokalnego folderu z plikami JSON")
 
     p = sub.add_parser("remove", help="usuń przedmiot z transakcjami i historią")
     p.add_argument("name")
@@ -350,6 +416,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("import", help="import zakupów z pliku CSV")
     p.add_argument("file")
+    p.add_argument("--force", action="store_true", help="dodaj także nazwy spoza katalogu")
 
     p = sub.add_parser("update", help="jednorazowo pobierz ceny, które czekają")
     p.add_argument("--force", action="store_true", help="pobierz wszystkie od nowa")
@@ -373,7 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {
     "buy": cmd_buy_sell, "add": cmd_buy_sell, "sell": cmd_buy_sell, "watch": cmd_watch, "remove": cmd_remove,
-    "tx": cmd_tx, "history": cmd_history, "import": cmd_import, "update": cmd_update, "worker": cmd_worker,
+    "tx": cmd_tx, "history": cmd_history, "rename": cmd_rename, "catalog": cmd_catalog, "import": cmd_import, "update": cmd_update, "worker": cmd_worker,
     "web": cmd_web, "status": cmd_status, "backup": cmd_backup,
 }
 

@@ -90,13 +90,20 @@
       <tbody>
       {% for p in items %}
         <tr class="{% if p.closed %}is-closed{% endif %}{% if p.watch_only %} is-watch{% endif %}" data-name="{{ p.item.name | lower }}">
+          {% set e = entries.get(p.item.name) %}
           <td data-v="{{ p.item.name | lower }}">
+            <span class="name-cell">
+            {% if e and e.image %}<img class="thumb" src="{{ e.image | thumb(64) }}" alt="" width="32" height="24" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<span class="thumb thumb-empty" aria-hidden="true"></span>{% endif %}
+            <span>
             <a href="/item/{{ p.item.id }}">{{ p.item.name }}</a>
             {% if p.watch_only %}<span class="badge">obserwowany</span>{% endif %}
             {% if p.closed %}<span class="badge">sprzedany</span>{% endif %}
             {% if p.estimated %}<span class="badge badge-warn" title="Cena zakupu szacunkowa — popraw">≈ cena zakupu</span>{% endif %}
-            {% if p.item.status == 'not_found' %}<span class="badge badge-err" title="{{ p.item.last_error }}">! nie ma na Steamie</span>
+            {% if catalog_loaded and not e and p.item.appid == 730 %}<a class="badge badge-err" href="/item/{{ p.item.id }}#rename" title="Nazwy nie ma w katalogu — kliknij, żeby poprawić">? popraw nazwę</a>
+            {% elif p.item.status == 'not_found' %}<span class="badge badge-err" title="{{ p.item.last_error }}">! nie ma na Steamie</span>
             {% elif p.item.fail_count %}<span class="badge badge-err" title="{{ p.item.last_error }}">! błąd pobrania</span>{% endif %}
+            </span>
+            </span>
           </td>
           <td class="num m-hide" data-v="{{ p.qty }}">{{ p.qty if p.tx_count else '—' }}</td>
           <td class="num m-hide" data-v="{{ p.avg_cost or 0 }}">{{ p.avg_cost | zl }}</td>

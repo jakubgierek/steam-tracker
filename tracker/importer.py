@@ -149,6 +149,28 @@ def parse_csv(text: str, today: str | None = None, default_appid: int = 730) -> 
     return rows, errors
 
 
+def resolve_rows(conn: sqlite3.Connection, rows: list[Row], allow_unknown: bool = False) -> list[str]:
+    """Zamienia nazwy na dokładne nazwy z katalogu (np. 'clutch case' -> 'Clutch Case').
+
+    Nazwy spoza katalogu są błędem z podpowiedzią, chyba że allow_unknown.
+    """
+    from . import catalog
+
+    errors = []
+    cache: dict[tuple[int, str], catalog.Resolved] = {}
+    for r in rows:
+        key = (r.appid, r.name)
+        if key not in cache:
+            cache[key] = catalog.resolve(conn, r.name, r.appid)
+        res = cache[key]
+        if res.name:
+            r.name = res.name
+        elif not allow_unknown:
+            hint = f" — może: {', '.join(res.suggestions)}?" if res.suggestions else ""
+            errors.append(f"wiersz {r.line}: nie ma „{r.name}” w katalogu przedmiotów Steam{hint}")
+    return errors
+
+
 def check_rows(conn: sqlite3.Connection, rows: list[Row]) -> list[str]:
     """Sprawdza, czy po imporcie żadna sprzedaż nie przekracza posiadanej ilości."""
     errors = []

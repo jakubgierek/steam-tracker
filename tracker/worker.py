@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from . import db, portfolio
+from . import catalog, db, portfolio
 from .money import format_money
 from .steam import RateLimited, SteamError, SteamMarket
 
@@ -44,6 +44,9 @@ class WorkerConfig:
     not_found_retry_hours: float = 24.0
     max_slowdown: float = 4.0
     tz: str = db.DEFAULT_TZ
+    catalog_url: str = catalog.DEFAULT_URL  # katalog nazw przedmiotów (nie Steam)
+    catalog_max_age_days: float = 7.0
+    catalog_retry_hours: float = 6.0
 
 
 def _ts(clock_value: float) -> datetime:
@@ -66,6 +69,7 @@ class Worker:
         self._stop = threading.Event()
         self._last_prune = 0.0
         self._last_heartbeat = 0.0
+        self._last_catalog_check = 0.0
 
     # ----- stan w bazie -----
 
@@ -255,6 +259,7 @@ class Worker:
         try:
             while not self._stop.is_set():
                 self._heartbeat()
+                self.maybe_refresh_catalog()
                 try:
                     wait = self.step()
                 except sqlite3.OperationalError as err:  # np. chwilowo zablokowana baza
@@ -265,6 +270,32 @@ class Worker:
         except KeyboardInterrupt:
             pass
         log.info("Worker zatrzymany")
+
+    def maybe_refresh_catalog(self, session=None) -> bool:
+        """Raz na jakiś czas sprawdza, czy pobrać katalog nazw (pusty, starszy niż tydzień albo zamówiony w panelu)."""
+        now = self.clock()
+        if now - self._last_catalog_check < 60:
+            return False
+        self._last_catalog_check = now
+        if not catalog.needs_refresh(self.conn, self.config.catalog_max_age_days):
+            return False
+        requested = db.get_meta(self.conn, "catalog_refresh_requested") == "1"
+        last_attempt = db.from_iso(db.get_meta(self.conn, "catalog_last_attempt"))
+        if (not requested and last_attempt is not None
+                and (db.now_utc() - last_attempt).total_seconds() < self.config.catalog_retry_hours * 3600
+                and catalog.count(self.conn) > 0):
+            return False
+        if (not requested and last_attempt is not None and catalog.count(self.conn) == 0
+                and (db.now_utc() - last_attempt).total_seconds() < 600):
+            return False  # pusty katalog i świeża porażka: kolejna próba za 10 min
+        log.info("Pobieram katalog przedmiotów…")
+        try:
+            n = catalog.refresh(self.conn, self.config.catalog_url, session)
+        except catalog.CatalogError as err:
+            log.warning("Katalog: %s", err)
+            return False
+        log.info("Katalog przedmiotów: %d nazw", n)
+        return True
 
     def _heartbeat(self) -> None:
         now = self.clock()

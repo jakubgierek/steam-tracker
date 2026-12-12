@@ -9,7 +9,8 @@ Prywatny tracker inwestycji w przedmioty ze **Steam Community Market**. Zapisuje
 - **Panel www** z wykresem wartości kolekcji na tle zainwestowanej kwoty, zyskiem/stratą w zł i %, zmianą od wczoraj, zyskiem ze sprzedaży i tabelą wszystkich pozycji (sortowanie, wyszukiwarka). Działa też na telefonie, w jasnym i ciemnym motywie.
 - **Worker**, który pobiera ceny bez przerwy, równym tempem przez całą dobę. Każdy przedmiot dostaje nową cenę najczęściej co 12 h. Gdy pobranie się nie uda, ponawia je po kilkudziesięciu sekundach, a gdy Steam zablokuje zapytania, robi przerwę.
 - **Każdy zakup zapisuje się osobno**, więc dokupienie tego samego przedmiotu po innej cenie liczy się poprawnie (średnia cena zakupu). Sprzedaż daje zysk zrealizowany.
-- **Strona przedmiotu** z wykresem ceny, listą transakcji (edycja, usuwanie) i przyciskiem „Pobierz cenę teraz”.
+- **Podpowiadanie nazw** z katalogu wszystkich przedmiotów CS2 (ponad 46 tys., z obrazkami): wpisujesz „redline ft” albo „karambit doppler fn” i wybierasz z listy. Nazwy wpisane z inną wielkością liter poprawiają się same, a literówki są wyłapywane z podpowiedzią poprawnej nazwy.
+- **Strona przedmiotu** z wykresem ceny, listą transakcji (edycja, usuwanie), zmianą nazwy i przyciskiem „Pobierz cenę teraz”.
 - **Import CSV**: setki zakupów naraz, np. z Excela.
 - **Komendy terminala** do wszystkiego, co jest w panelu.
 
@@ -70,8 +71,10 @@ Waluta to domyślnie złotówki. Żeby śledzić ceny w innej walucie, przy **pi
 
 W panelu kliknij **Dodaj** i wpisz:
 
-- **nazwę albo link**: najprościej otwórz przedmiot na [rynku Steam](https://steamcommunity.com/market/) i wklej link z paska adresu. Ręcznie wpisana nazwa musi być dokładnie taka jak na rynku, po angielsku, ze stanem w nawiasie, np. `AK-47 | Redline (Field-Tested)`;
+- **przedmiot**: zacznij pisać po angielsku (np. `redline ft`, `clutch`, `karambit doppler fn`) i wybierz z listy podpowiedzi. Działają skróty stanów `fn`, `mw`, `ft`, `ww`, `bs` i `st` dla StatTrak™. Możesz też wkleić link do przedmiotu z [rynku Steam](https://steamcommunity.com/market/);
 - **ilość**, **cenę za sztukę** i **datę zakupu**.
+
+Podpowiedzi działają, gdy worker pobierze katalog przedmiotów — robi to sam przy pierwszym uruchomieniu (ok. minuty) i potem raz w tygodniu. Ręcznie: `python -m tracker catalog`.
 
 Ten sam przedmiot kupiony kilka razy dodajesz po prostu ponownie. Zaznacz „Tylko obserwuj cenę”, żeby śledzić przedmiot, którego nie masz. Dużo zakupów naraz dodasz przez **Import** (format opisany niżej, w sekcji [Import CSV](#import-csv)).
 
@@ -232,6 +235,16 @@ rm -rf ~/steam-tracker        # usuwa też bazę — najpierw zrób kopię, jeś
 
 Przy sprzedaży wpisuj kwotę, którą faktycznie dostałeś za sztukę (po prowizji Steama). Kwoty są przechowywane w groszach (liczby całkowite), więc nie ma błędów zaokrągleń.
 
+## Katalog przedmiotów
+
+Podpowiedzi i sprawdzanie nazw korzystają z katalogu wszystkich przedmiotów CS2, które da się sprzedać na rynku (skiny we wszystkich stanach, StatTrak™ i Souvenir, naklejki, skrzynie, kapsuły, klucze, agenci, naszywki, breloczki, zestawy muzyczne, graffiti…). Źródłem są otwarte dane [ByMykel/CSGO-API](https://github.com/ByMykel/CSGO-API), generowane z plików gry. Pobieranie katalogu nie jest zapytaniem do Steama, więc nie zużywa limitu.
+
+- Worker pobiera katalog przy pierwszym starcie i odświeża go raz w tygodniu; na stronie **Status** jest przycisk „Pobierz katalog teraz”.
+- Po pobraniu nazwy różniące się tylko wielkością liter (np. `clutch case`) same zmieniają się na poprawne (`Clutch Case`). Jeśli ten sam przedmiot był dodany dwa razy pod różnymi nazwami, łączy się w jeden.
+- Przedmiot o nazwie spoza katalogu dostaje w tabeli znaczek „? popraw nazwę”, a na jego stronie są podpowiedzi i pole **Zmień nazwę**.
+- Nowość, której jeszcze nie ma w katalogu, dodasz zaznaczając „Dodaj mimo to” (w terminalu: `--force`).
+- Katalog obejmuje tylko CS2. Przedmioty z innych gier dodajesz linkiem z rynku, bez sprawdzania nazwy.
+
 ## Pobieranie cen i limity Steama
 
 Steam nie ma oficjalnego API do cen z rynku. Tracker korzysta z endpointu `market/priceoverview`, którego używa sama strona rynku. Steam nie publikuje limitów, ale blokuje adresy IP, które pytają za często (odpowiedź **429**). Dlatego worker:
@@ -265,7 +278,7 @@ Dreams & Nightmares Case;10;7,50;2026-12-01;sprzedaż
 Kilowatt Case
 ```
 
-- **nazwa**: dokładnie jak na rynku Steam (po angielsku, ze stanem w nawiasie) albo link do przedmiotu na rynku;
+- **nazwa**: jak na rynku Steam (po angielsku, ze stanem w nawiasie; wielkość liter nie ma znaczenia) albo link do przedmiotu na rynku. Nazwy spoza katalogu są zgłaszane z podpowiedzią poprawnej;
 - **ilość** i **cena** za sztukę: razem albo wcale (sama nazwa = tylko obserwowanie ceny);
 - **data**: `RRRR-MM-DD` albo `DD.MM.RRRR`; pusta = dzisiaj;
 - **typ**: pusty / `kupno` albo `sprzedaż`. Nagłówek jest opcjonalny.
@@ -289,6 +302,8 @@ python -m tracker worker                            # pobieranie bez przerwy
 python -m tracker web [--port 8080]                 # panel www
 python -m tracker status                            # stan workera
 python -m tracker backup [--keep 14]                # kopia bazy
+python -m tracker rename "genesis terminal" "Sealed Genesis Terminal"   # zmień nazwę (łączy z istniejącym)
+python -m tracker catalog                           # pobierz katalog przedmiotów teraz
 python -m tracker remove redline --yes              # usuń przedmiot razem z historią
 ```
 
@@ -306,6 +321,7 @@ Zmienne środowiskowe (na serwerze w `/etc/steam-tracker.env`) albo opcje w kome
 | `STEAM_TRACKER_DB` | `--db` | `data/tracker.db` | plik bazy |
 | `STEAM_TRACKER_CURRENCY` | `--currency` | `PLN` | waluta nowej bazy (potem stała) |
 | `STEAM_TRACKER_HOST` / `STEAM_TRACKER_PORT` | `web --host` / `web --port` | `127.0.0.1` / `8080` | adres panelu |
+| `STEAM_TRACKER_CATALOG_URL` | `catalog --url` | ByMykel/CSGO-API (GitHub) | skąd pobierać katalog przedmiotów |
 
 Opcje `--db`, `--currency`, `--tz`, `--interval` i `--min-age` wpisuje się przed nazwą komendy, np. `python -m tracker --interval 90 worker`.
 
@@ -313,7 +329,8 @@ Opcje `--db`, `--currency`, `--tz`, `--interval` i `--min-age` wpisuje się prze
 
 | Problem | Co zrobić |
 |---|---|
-| Przy przedmiocie „! nie ma na Steamie” | Nazwa nie zgadza się z rynkiem. Usuń przedmiot i dodaj go ponownie, wklejając link z rynku Steam. |
+| Przy przedmiocie „? popraw nazwę” albo „! nie ma na Steamie” | Nazwa nie zgadza się z rynkiem. Otwórz przedmiot i popraw nazwę w polu „Zmień nazwę” (z podpowiedziami). |
+| Brak podpowiedzi przy wpisywaniu nazwy | Katalog jeszcze się nie pobrał albo pobieranie się nie udało — zobacz stronę Status i kliknij „Pobierz katalog teraz”. |
 | W panelu „Worker nie działa” | Na serwerze: `sudo systemctl status steam-tracker-worker` i `journalctl -u steam-tracker-worker -n 50`. Lokalnie: uruchom `python -m tracker worker`. |
 | Pauza po „429” | Steam chwilowo blokuje Twój adres IP. Worker poczeka sam; nie restartuj go w kółko. Jeśli blokady wracają, zwiększ `STEAM_TRACKER_INTERVAL` (np. do 90). |
 | „Address already in use” przy `web` | Port 8080 jest zajęty — uruchom z `--port 8081` (na serwerze zmień `STEAM_TRACKER_PORT`). |
@@ -328,6 +345,7 @@ tracker/
   db.py         baza SQLite (przedmioty, transakcje, ceny, log) + migracje
   portfolio.py  pozycje, średni koszt, zysk/strata, dzienna wartość portfela
   worker.py     harmonogram pobierania: tempo, priorytety, ponowienia, pauzy po 429
+  catalog.py    katalog przedmiotów CS2: pobieranie, podpowiedzi, sprawdzanie nazw
   importer.py   import CSV
   cli.py        komendy terminala
   web/          panel (FastAPI + Jinja2, wykresy w czystym SVG/JS bez bibliotek)
