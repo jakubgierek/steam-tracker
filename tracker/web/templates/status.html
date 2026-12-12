@@ -89,6 +89,7 @@ Przedmiot jest odpytywany najczęściej co {{ w.min_age_hours | num(0) }} h; dro
           <td>
             {% if r.outcome == 'ok' %}<span class="pos">✓ ok</span>
             {% elif r.outcome == 'not_found' %}<span class="warn">? nie ma na Steamie</span>
+            {% elif r.outcome == 'empty' %}<span class="warn">? Steam nie podał ceny</span>
             {% elif r.outcome == 'ratelimited' %}<span class="neg">✕ 429 — za dużo zapytań</span>
             {% else %}<span class="neg">✕ błąd</span>{% endif %}
             {% if r.detail %}<span class="muted small"> {{ r.detail }}</span>{% endif %}

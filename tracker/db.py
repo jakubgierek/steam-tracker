@@ -487,6 +487,20 @@ def save_price(
     )
 
 
+def remove_empty_prices(conn: sqlite3.Connection) -> int:
+    """Usuwa zapisy bez żadnej ceny (wersja 0.2 zapisywała tak puste odpowiedzi Steama).
+
+    Przedmiot, który przez to traci jedyną cenę, wraca do kolejki jako „bez ceny”.
+    """
+    with conn:
+        cur = conn.execute("DELETE FROM prices WHERE lowest IS NULL AND median IS NULL")
+        if cur.rowcount:
+            conn.execute(
+                "UPDATE items SET last_ok_at = (SELECT MAX(fetched_at) FROM prices WHERE prices.item_id = items.id)"
+            )
+    return cur.rowcount
+
+
 def price_history(conn: sqlite3.Connection, item_id: int, limit: int | None = None) -> list[sqlite3.Row]:
     sql = "SELECT fetched_at, day, currency, lowest, median, volume FROM prices WHERE item_id = ? ORDER BY fetched_at DESC, id DESC"
     args: tuple = (item_id,)

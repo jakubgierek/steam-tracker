@@ -42,6 +42,7 @@ class WorkerConfig:
     error_streak_limit: int = 3  # tyle błędów z rzędu = pauza całego workera
     error_pause_max: float = 30 * 60
     not_found_retry_hours: float = 24.0
+    no_data_retry_hours: float = 6.0
     max_slowdown: float = 4.0
     tz: str = db.DEFAULT_TZ
     catalog_url: str = catalog.DEFAULT_URL  # katalog nazw przedmiotów (nie Steam)
@@ -118,7 +119,7 @@ class Worker:
                 key = (0, 0.0, item.id)
             elif item.fail_count > 0:
                 key = (1, next_try.timestamp() if next_try else 0.0, item.id)
-            elif item.status == "not_found":
+            elif item.status in ("not_found", "no_data"):
                 key = (3, 0.0, item.id)
             elif last_ok is None:
                 key = (2, db.from_iso(item.added_at).timestamp(), item.id)
@@ -213,6 +214,22 @@ class Worker:
             log.info("Nie znaleziono na Steamie: %s", item.name)
             return "not_found"
 
+        if result.lowest is None and result.median is None:
+            # Steam odpowiada "success" bez żadnej ceny: zła nazwa (np. inna wielkość liter)
+            # albo przedmiot bez ofert i bez sprzedaży. Nie zapisujemy pustej ceny i próbujemy później.
+            retry_at = now_dt + timedelta(hours=self.config.no_data_retry_hours)
+            with conn:
+                db.log_fetch(conn, now_dt, item.id, "empty")
+                conn.execute(
+                    "UPDATE items SET status = 'no_data', fail_count = 0, force_refresh = 0, next_try_at = ?, "
+                    "last_try_at = ?, last_error = ? WHERE id = ?",
+                    (db.iso(retry_at), db.iso(now_dt),
+                     "Steam nie podał ceny — sprawdź nazwę albo przedmiot nie ma ofert ani sprzedaży", item.id),
+                )
+            self._set_state(error_streak=0)
+            log.info("%s: Steam nie podał ceny (zła nazwa albo brak ofert i sprzedaży)", item.name)
+            return "empty"
+
         with conn:
             db.save_price(conn, item.id, self.currency, result.lowest, result.median, result.volume,
                           when=now_dt, tz=self.config.tz)
@@ -256,6 +273,9 @@ class Worker:
         log.info("Worker start: zapytanie co %d s, przedmiot max co %g h, waluta %s",
                  self.config.interval, self.config.min_age_hours, self.currency)
         self._set_state(interval=self.config.interval, min_age_hours=self.config.min_age_hours)
+        removed = db.remove_empty_prices(self.conn)
+        if removed:
+            log.info("Usunięto %d pustych odpowiedzi Steama zapisanych jako ceny", removed)
         try:
             while not self._stop.is_set():
                 self._heartbeat()
@@ -353,8 +373,8 @@ def status(conn: sqlite3.Connection, config: WorkerConfig, now: datetime | None 
     interval = base_interval * slowdown
 
     tracked = [p for p in portfolio.positions(conn) if p.tracked]
-    never = sum(1 for p in tracked if p.item.last_ok_at is None and p.item.status != "not_found")
-    errors = [p for p in tracked if p.item.fail_count > 0 or p.item.status == "not_found"]
+    never = sum(1 for p in tracked if p.item.last_ok_at is None and p.item.status == "ok")
+    errors = [p for p in tracked if p.item.fail_count > 0 or p.item.status in ("not_found", "no_data")]
     ages = [(now - db.from_iso(p.item.last_ok_at)).total_seconds() / 3600 for p in tracked if p.item.last_ok_at]
     stale = sum(1 for a in ages if a > 24)
 

@@ -101,6 +101,7 @@
             {% if p.estimated %}<span class="badge badge-warn" title="Cena zakupu szacunkowa — popraw">≈ cena zakupu</span>{% endif %}
             {% if catalog_loaded and not e and p.item.appid == 730 %}<a class="badge badge-err" href="/item/{{ p.item.id }}#rename" title="Nazwy nie ma w katalogu — kliknij, żeby poprawić">? popraw nazwę</a>
             {% elif p.item.status == 'not_found' %}<span class="badge badge-err" title="{{ p.item.last_error }}">! nie ma na Steamie</span>
+            {% elif p.item.status == 'no_data' %}<span class="badge badge-warn" title="{{ p.item.last_error }}">? brak ceny na rynku</span>
             {% elif p.item.fail_count %}<span class="badge badge-err" title="{{ p.item.last_error }}">! błąd pobrania</span>{% endif %}
             </span>
             </span>

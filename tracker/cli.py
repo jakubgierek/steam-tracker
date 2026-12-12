@@ -77,6 +77,8 @@ def print_positions(conn, currency: str, tz: str, show_all: bool) -> None:
         flag = " *" if p.estimated else ("  (obserwowany)" if p.watch_only else "")
         if p.item.status == "not_found":
             flag += "  ! nie ma na Steamie"
+        elif p.item.status == "no_data":
+            flag += "  ! Steam nie podał ceny"
         print(
             f"{_short(p.item.name, name_w):<{name_w}}  {p.qty:>5}  {format_money(p.avg_cost, currency):>11}  "
             f"{format_money(p.price, currency):>11}  {format_money(p.value, currency):>13}  "
@@ -287,7 +289,8 @@ def cmd_update(args, conn, currency: str, tz: str) -> int:
         print(f"Steam niedawno zablokował zapytania — poczekaj jeszcze ok. {left} min.", file=sys.stderr)
         return EXIT_RATE_LIMITED
 
-    labels = {"ok": "ok", "not_found": "NIE MA NA STEAMIE", "error": "błąd", "ratelimited": "429 — przerywam"}
+    labels = {"ok": "ok", "not_found": "NIE MA NA STEAMIE", "empty": "BRAK CENY (sprawdź nazwę)", "error": "błąd",
+              "ratelimited": "429 — przerywam"}
     done = {"n": 0}
 
     def report(pos, outcome):

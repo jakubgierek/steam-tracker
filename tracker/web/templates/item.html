@@ -27,6 +27,8 @@
 </div>
 {% elif item.status == 'not_found' %}
 <p class="alert">Steam nie zna przedmiotu o tej nazwie. Popraw nazwę niżej („Zmień nazwę”).</p>
+{% elif item.status == 'no_data' %}
+<p class="note">Steam nie podał dla tego przedmiotu żadnej ceny — nie ma teraz ofert ani sprzedaży z ostatniej doby. Kolejna próba {{ item.next_try_at | ago }}.</p>
 {% elif item.fail_count %}
 <p class="alert">Ostatnie pobranie się nie udało ({{ item.last_error }}). Kolejna próba {{ item.next_try_at | ago }}.</p>
 {% endif %}

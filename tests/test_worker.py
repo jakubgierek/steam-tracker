@@ -140,6 +140,27 @@ class WorkerTests(unittest.TestCase):
         st = status(self.conn, self.config, now=db.from_iso(db.iso(db.now_utc())))
         self.assertEqual(len(st["errors"]), 1)
 
+    def test_empty_answer_is_not_a_price(self):
+        item = self.buy("clutch case", 500, 195)
+        m = FakeMarket([PriceResult(found=True), PriceResult(True, 210, 205, 900)])
+        w = self.worker(m)
+        self.run_steps(w, 5 * 60)
+        row = db.get_item(self.conn, item)
+        self.assertEqual((row.status, row.last_ok_at, row.median), ("no_data", None, None))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM prices").fetchone()[0], 0)
+        self.assertEqual(len(m.calls), 1)
+        self.run_steps(w, 6 * 3600 + 120)  # ponowna próba po 6 h
+        row = db.get_item(self.conn, item)
+        self.assertEqual((row.status, row.median), ("ok", 205))
+
+    def test_old_empty_prices_are_removed(self):
+        item = self.buy("A", 1, 100)
+        db.save_price(self.conn, item, "PLN", None, None, None, when=db.from_iso("2026-12-12T08:00:00+00:00"))
+        self.conn.execute("UPDATE items SET last_ok_at = '2026-12-12T08:00:00+00:00'")
+        self.conn.commit()
+        self.assertEqual(db.remove_empty_prices(self.conn), 1)
+        self.assertIsNone(db.get_item(self.conn, item).last_ok_at)  # wraca do kolejki jako „bez ceny”
+
     def test_closed_positions_are_not_fetched_but_watchlist_is(self):
         sold = self.buy("Sold", 1, 100)
         db.add_transaction(self.conn, sold, "sell", 1, 200, "2026-12-02")
