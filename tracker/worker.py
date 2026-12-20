@@ -173,14 +173,21 @@ class Worker:
         except RateLimited as err:
             streak = int(st["ratelimit_streak"]) + 1
             pause = min(self.config.ratelimit_pause * 2 ** (streak - 1), self.config.ratelimit_pause_max)
-            slowdown = min(st["slowdown"] * 1.5, self.config.max_slowdown)
+            # Zwalniamy tylko, gdy blokada przyszła w trakcie ciągłego pobierania. Po długiej ciszy
+            # (np. pierwsze zapytanie od 12 h) to nie nasze tempo ją wywołało — wtedy sama pauza.
+            gap = now - st["last_request_at"] if st["last_request_at"] else None
+            busy = gap is not None and gap <= 3 * self.config.interval * st["slowdown"]
+            values = {"paused_until": now + pause, "ratelimit_streak": streak, "last_ratelimit_at": now}
+            if busy:
+                values["slowdown"] = min(st["slowdown"] * 1.5, self.config.max_slowdown)
+                values["slowdown_changed_at"] = now
             with conn:
                 db.log_fetch(conn, now_dt, item.id, "ratelimited", f"pauza {int(pause // 60)} min")
                 conn.execute("UPDATE items SET last_try_at = ? WHERE id = ?", (db.iso(now_dt), item.id))
-            self._set_state(paused_until=now + pause, ratelimit_streak=streak, slowdown=slowdown,
-                            slowdown_changed_at=now, last_ratelimit_at=now)
-            log.warning("Steam: za dużo zapytań (429) — pauza %d min, tempo co %d s. %s",
-                        pause // 60, self.config.interval * slowdown, err)
+            self._set_state(**values)
+            log.warning("Steam: za dużo zapytań (429) — pauza %d min, tempo co %d s%s. %s",
+                        pause // 60, self.config.interval * values.get("slowdown", st["slowdown"]),
+                        " (zwolnione)" if busy else "", err)
             return "ratelimited"
         except SteamError as err:
             fails = item.fail_count + 1
@@ -249,8 +256,7 @@ class Worker:
                 (db.iso(now_dt), db.iso(now_dt), item.id),
             )
         values: dict[str, float] = {"error_streak": 0, "ratelimit_streak": 0}
-        quiet_since = max(st["last_ratelimit_at"], st["slowdown_changed_at"])
-        if st["slowdown"] > 1.0 and now - quiet_since > 24 * 3600:
+        if st["slowdown"] > 1.0 and now - st["slowdown_changed_at"] > 24 * 3600:
             values["slowdown"] = max(1.0, st["slowdown"] / 1.5)
             values["slowdown_changed_at"] = now
         self._set_state(**values)

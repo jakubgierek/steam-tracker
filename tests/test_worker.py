@@ -99,21 +99,22 @@ class WorkerTests(unittest.TestCase):
     def test_rate_limit_pauses_and_slows_down(self):
         for i in range(3):
             self.buy(f"I{i}", 1, 100)
-        m = FakeMarket([RateLimited("429")])
+        m = FakeMarket([PriceResult(True, 1, 1, 1), RateLimited("429")])
         w = self.worker(m)
-        self.run_steps(w, 1)
+        self.run_steps(w, 61)  # pierwsze ok, drugie (w trakcie ciągłego pobierania) dostaje 429
         st = w.state()
+        self.assertEqual(len(m.calls), 2)
         self.assertAlmostEqual(st["paused_until"] - st["last_request_at"], 15 * 60)
         self.assertAlmostEqual(st["slowdown"], 1.5)
         self.run_steps(w, 14 * 60)
-        self.assertEqual(len(m.calls), 1)  # w trakcie pauzy cisza
+        self.assertEqual(len(m.calls), 2)  # w trakcie pauzy cisza
         self.run_steps(w, 2 * 60)
-        self.assertEqual(len(m.calls), 2)
-        self.assertEqual(db.get_item(self.conn, 1).median, 900)  # ten sam przedmiot ponowiony
-        self.run_steps(w, 25)
-        self.assertEqual(len(m.calls), 2)  # wolniej: co 90 s zamiast 60 s
-        self.run_steps(w, 10)
         self.assertEqual(len(m.calls), 3)
+        self.assertEqual(db.get_item(self.conn, 2).median, 900)  # ten sam przedmiot ponowiony
+        self.run_steps(w, 25)
+        self.assertEqual(len(m.calls), 3)  # wolniej: co 90 s zamiast 60 s
+        self.run_steps(w, 10)
+        self.assertEqual(len(m.calls), 4)
 
     def test_second_rate_limit_doubles_pause_and_state_survives_restart(self):
         self.buy("A", 1, 100)
@@ -186,6 +187,26 @@ class WorkerTests(unittest.TestCase):
         self.run_steps(w, 1)
         tx = db.list_transactions(self.conn, item)[0]
         self.assertEqual((tx.unit_price, tx.estimated), (900, 1))
+
+    def test_rate_limit_after_long_silence_does_not_slow_down(self):
+        self.buy("A", 1, 100)
+        m = FakeMarket([PriceResult(True, 1, 1, 1), RateLimited("429")])
+        w = self.worker(m)
+        self.run_steps(w, 61)
+        self.clock.advance(12 * 3600)  # 12 h ciszy, potem 429 na pierwszym zapytaniu
+        self.run_steps(w, 61)
+        st = w.state()
+        self.assertEqual(len(m.calls), 2)
+        self.assertGreater(st["paused_until"], self.clock.now)
+        self.assertAlmostEqual(st["slowdown"], 1.0)
+
+    def test_slowdown_recovers_after_quiet_day_despite_isolated_429(self):
+        self.buy("A", 1, 100)
+        db.set_meta(self.conn, {"worker_slowdown": 3.375, "worker_slowdown_changed_at": self.clock.now - 25 * 3600,
+                                "worker_last_ratelimit_at": self.clock.now - 3600})
+        w = self.worker(FakeMarket())
+        self.run_steps(w, 1)
+        self.assertAlmostEqual(w.state()["slowdown"], 2.25)
 
     def test_slowdown_recovers_after_quiet_day(self):
         self.buy("A", 1, 100)
