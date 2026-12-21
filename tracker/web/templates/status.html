@@ -27,7 +27,7 @@
   <div class="tile">
     <div class="tile-label">Ostatnie 24 h</div>
     <div class="tile-value">{{ w.requests_24h }}</div>
-    <div class="tile-sub">ok {{ w.counts_24h.get('ok', 0) }} · błędy {{ w.counts_24h.get('error', 0) }} · 429: {{ w.counts_24h.get('ratelimited', 0) }}</div>
+    <div class="tile-sub">ok {{ w.counts_24h.get('ok', 0) }} · hist. {{ w.counts_24h.get('history', 0) }} · błędy {{ w.counts_24h.get('error', 0) + w.counts_24h.get('history_error', 0) }} · 429: {{ w.counts_24h.get('ratelimited', 0) }}</div>
   </div>
 </section>
 
@@ -52,6 +52,42 @@ Przedmiot jest odpytywany najczęściej co {{ w.min_age_hours | num(0) }} h; dro
     {% else %}Katalog jeszcze nie jest pobrany — worker pobierze go automatycznie w ciągu minuty od startu.{% endif %}
   </p>
   {% if ci.error %}<p class="alert">Ostatnia próba pobrania nie udała się: {{ ci.error }}</p>{% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <h2>Ceny gotówkowe (Skinport)</h2>
+    <form method="post" action="/skinport/refresh"><button class="btn btn-ghost" type="submit">Pobierz teraz</button></form>
+  </div>
+  <p class="muted">
+    {% if sk.updated_at %}Ostatnio {{ sk.updated_at | ago }}: cena dla {{ sk.priced }} przedmiotów{% if sk.missing %}, {{ sk.missing }} bez sprzedaży na Skinporcie (wycena: Steam × typowy stosunek){% endif %}. Worker odświeża co {{ config.skinport_hours | num(0) }} h — to inny serwer niż Steam, nie zabiera limitu Steama.
+    {% else %}Jeszcze nie pobrano — worker zrobi to w ciągu minuty od startu.{% endif %}
+  </p>
+  {% if sk.error %}<p class="alert">Ostatnia próba nie udała się: {{ sk.error }}</p>{% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <h2>Historia cen ze Steama</h2>
+    {% if hist.error %}<form method="post" action="/history/retry"><button class="btn btn-ghost" type="submit">Ponów błędy teraz</button></form>{% endif %}
+  </div>
+  <p class="muted">
+    Pobrana dla {{ hist.ok }} z {{ hist.total }} przedmiotów{% if hist.waiting %} · w kolejce: {{ hist.waiting }} (jeden przedmiot na zapytanie, gdy żadna cena nie czeka){% endif %}{% if hist.none %} · bez historii na Steamie: {{ hist.none }}{% endif %}{% if hist.error %} · z błędem: {{ hist.error }}{% endif %}.
+    {% if hist.currency and hist.currency != currency %}Steam podaje historię w {{ hist.currency }} — przeliczam ją kursem NBP z każdego dnia.{% endif %}
+    Historia uzupełnia dni sprzed uruchomienia workera, od pierwszego zakupu (minimum rok wstecz).
+  </p>
+  {% if hist.errors %}
+  <div class="table-scroll">
+    <table class="data">
+      <thead><tr><th>Przedmiot</th><th>Błąd</th><th>Następna próba</th></tr></thead>
+      <tbody>
+      {% for r in hist.errors %}
+        <tr><td><a href="/item/{{ r.id }}">{{ r.name }}</a></td><td>{{ r.history_error or '—' }}</td><td>{{ r.history_next_try | ago if r.history_next_try else '—' }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
 </section>
 
 {% if w.errors %}
@@ -91,6 +127,8 @@ Przedmiot jest odpytywany najczęściej co {{ w.min_age_hours | num(0) }} h; dro
             {% elif r.outcome == 'not_found' %}<span class="warn">? nie ma na Steamie</span>
             {% elif r.outcome == 'empty' %}<span class="warn">? Steam nie podał ceny</span>
             {% elif r.outcome == 'ratelimited' %}<span class="neg">✕ 429 — za dużo zapytań</span>
+            {% elif r.outcome == 'history' %}<span class="pos">✓ historia</span>
+            {% elif r.outcome == 'history_error' %}<span class="neg">✕ historia</span>
             {% else %}<span class="neg">✕ błąd</span>{% endif %}
             {% if r.detail %}<span class="muted small"> {{ r.detail }}</span>{% endif %}
           </td>

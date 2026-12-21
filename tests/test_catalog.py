@@ -186,7 +186,7 @@ class DownloadTests(unittest.TestCase):
 
     def test_worker_refreshes_empty_catalog_and_on_request(self):
         clock = Clock()
-        w = Worker(self.conn, FakeMarket(), WorkerConfig(), clock=clock)
+        w = Worker(self.conn, FakeMarket(), WorkerConfig(history=False, skinport=False), clock=clock)
         self.assertTrue(w.maybe_refresh_catalog(FakeSession(self.dir)))
         self.assertFalse(w.maybe_refresh_catalog(FakeSession(self.dir)))  # świeży i sprawdzany max co minutę
         clock.advance(61)

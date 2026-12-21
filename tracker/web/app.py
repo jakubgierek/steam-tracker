@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .. import __version__, catalog, db, importer, portfolio
+from .. import __version__, catalog, db, history, importer, portfolio, skinport
 from ..money import _SYMBOLS, format_money
 from ..worker import WorkerConfig, status as worker_status
 
@@ -31,6 +31,8 @@ MESSAGES = {
     "tx_deleted": "Usunięto transakcję.",
     "item_deleted": "Usunięto przedmiot.",
     "refresh": "Cena zostanie pobrana przy najbliższym zapytaniu workera.",
+    "skinport": "Worker pobierze ceny ze Skinporta w ciągu minuty (najczęściej raz na 5 minut).",
+    "history": "Historia cen w kolejce — worker pobiera ją w wolnych chwilach, jeden przedmiot na zapytanie.",
     "renamed": "Zmieniono nazwę — cena zostanie pobrana przy najbliższym zapytaniu workera.",
     "catalog": "Worker pobierze katalog przedmiotów w ciągu minuty.",
 }
@@ -141,17 +143,39 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
     def redirect(url: str) -> RedirectResponse:
         return RedirectResponse(url, status_code=303)
 
-    def series(conn: sqlite3.Connection) -> list[dict]:
+    def series(conn: sqlite3.Connection, summary: portfolio.Summary | None = None) -> list[dict]:
+        """Dzienna wartość portfela. Przeliczenie całości trwa chwilę przy długiej historii, więc
+        jest w pamięci do zmiany transakcji albo przeszłych cen; dzisiejszy punkt bierzemy
+        z bieżącego podsumowania (worker dopisuje ceny co minutę)."""
+        today = db.today(tz)
         key = (
-            conn.execute("SELECT MAX(id) FROM prices").fetchone()[0],
+            tuple(conn.execute("SELECT COUNT(*), MAX(id) FROM prices WHERE day < ?", (today,)).fetchone()),
+            conn.execute("SELECT COUNT(*) FROM cash_prices").fetchone()[0],
             db.get_meta(conn, "tx_rev"),
-            db.today(tz),
+            today,
         )
         if cache.get("series_key") != key:
-            points = portfolio.daily_series(conn, db.today(tz))
-            cache["series"] = [{"d": p.day, "v": p.value, "i": p.invested, "r": p.realized} for p in points]
+            points = portfolio.daily_series(conn, today)
+            cache["series"] = [{"d": p.day, "v": p.value, "i": p.invested, "r": p.realized, "s": p.steam}
+                               for p in points]
             cache["series_key"] = key
-        return cache["series"]
+        points = list(cache["series"])
+        if points and points[-1]["d"] == today:
+            if summary is None:
+                summary = portfolio.summarize(portfolio.positions(conn))
+            points[-1] = {"d": today, "v": summary.value, "i": summary.invested, "r": summary.realized,
+                          "s": summary.steam_value}
+        return points
+
+    def sources(conn: sqlite3.Connection) -> dict:
+        """Skąd są dane na wykresie portfela (do opisu pod wykresem)."""
+        row = conn.execute(
+            "SELECT MIN(CASE WHEN source = 'live' THEN day END) AS live_from, "
+            "MIN(CASE WHEN source = 'history' THEN day END) AS history_from FROM prices"
+        ).fetchone()
+        cash_from = conn.execute("SELECT MIN(day) FROM cash_prices").fetchone()[0]
+        return {"live_from": row["live_from"], "history_from": row["history_from"], "cash_from": cash_from,
+                "history_currency": db.get_meta(conn, "history_currency")}
 
     @app.middleware("http")
     async def same_origin_posts(request: Request, call_next):
@@ -172,9 +196,10 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         try:
             items = portfolio.positions(conn)
             summary = portfolio.summarize(items)
-            points = series(conn)
+            points = series(conn, summary)
             entries = catalog.lookup_many(conn, [p.item.name for p in items])
             catalog_loaded = catalog.count(conn) > 0
+            src = sources(conn)
         finally:
             conn.close()
         items.sort(key=lambda p: (-(p.value or 0), p.item.name.lower()))
@@ -185,7 +210,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         return render(request, "index.html", {
             "items": items, "summary": summary, "series": points, "change": change,
             "closed_count": sum(1 for p in items if p.closed), "entries": entries,
-            "catalog_loaded": catalog_loaded,
+            "catalog_loaded": catalog_loaded, "src": src, "ratio": items[0].ratio if items else None,
         })
 
     @app.get("/item/{item_id}", response_class=HTMLResponse)
@@ -200,7 +225,8 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             if pos is None:
                 return render(request, "not_found.html", {}, status_code=404)
             txs = db.list_transactions(conn, item_id)
-            history = list(reversed(db.price_history(conn, item_id)))
+            prices, price_meta = portfolio.item_daily(conn, item_id, pos.ratio)
+            hist_currency = db.get_meta(conn, "history_currency")
             entry = catalog.lookup_many(conn, [pos.item.name]).get(pos.item.name)
             suggestions = []
             if entry is None and pos.item.appid == catalog.CATALOG_APPID and catalog.count(conn):
@@ -208,9 +234,9 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             catalog_loaded = catalog.count(conn) > 0
         finally:
             conn.close()
-        prices = [{"t": r["fetched_at"], "m": r["median"], "l": r["lowest"], "n": r["volume"]} for r in history]
         return render(request, "item.html", {
-            "pos": pos, "item": pos.item, "txs": list(reversed(txs)), "prices": prices,
+            "pos": pos, "item": pos.item, "txs": list(reversed(txs)), "prices": prices, "price_meta": price_meta,
+            "hist_currency": hist_currency,
             "error": error, "form": form or {"kind": "buy", "date": db.today(tz)},
             "entry": entry, "suggestions": suggestions, "catalog_loaded": catalog_loaded,
             "rename_error": rename_error, "rename_form": rename_form or {},
@@ -399,9 +425,11 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         conn = connect()
         try:
             log_rows = db.recent_log(conn, 80)
+            hist = history.counts(conn, db.today(tz))
+            sk = skinport.info(conn)
         finally:
             conn.close()
-        return render(request, "status.html", {"log": log_rows, "config": config})
+        return render(request, "status.html", {"log": log_rows, "config": config, "hist": hist, "sk": sk})
 
     # ---------- API ----------
 
@@ -413,6 +441,27 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         finally:
             conn.close()
         return redirect("/status?msg=catalog")
+
+    @app.post("/skinport/refresh")
+    def skinport_refresh():
+        conn = connect()
+        try:
+            db.set_meta(conn, {"skinport_refresh_requested": 1})
+        finally:
+            conn.close()
+        return redirect("/status?msg=skinport")
+
+    @app.post("/history/retry")
+    def history_retry():
+        conn = connect()
+        try:
+            with conn:
+                conn.execute("UPDATE items SET history_next_try = NULL, history_fails = 0 "
+                             "WHERE history_status = 'error'")
+            db.set_meta(conn, {"worker_history_paused_until": 0})
+        finally:
+            conn.close()
+        return redirect("/status?msg=history")
 
     @app.get("/api/suggest")
     def api_suggest(q: str = "", limit: int = 12):
@@ -452,7 +501,9 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         finally:
             conn.close()
         return {"currency": currency, "value": s.value, "invested": s.invested, "unrealized": s.unrealized,
-                "realized": s.realized, "positions": s.positions, "units": s.units}
+                "realized": s.realized, "positions": s.positions, "units": s.units,
+                "valuation": "skinport" if s.cash_priced else "steam", "steam_value": s.steam_value,
+                "priced_skinport": s.cash_priced, "priced_estimate": s.cash_estimated}
 
     @app.get("/healthz", response_class=PlainTextResponse)
     def healthz():

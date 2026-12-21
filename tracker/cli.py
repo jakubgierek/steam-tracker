@@ -15,9 +15,9 @@ import os
 import sys
 from pathlib import Path
 
-from . import catalog, db, importer, portfolio
+from . import catalog, db, history, importer, portfolio, skinport
 from .money import format_money
-from .steam import SteamMarket
+from .steam import RateLimited, SteamError, SteamMarket
 from .worker import Worker, WorkerConfig, status
 
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "data" / "tracker.db"
@@ -69,7 +69,7 @@ def print_positions(conn, currency: str, tz: str, show_all: bool) -> None:
         return
     shown.sort(key=lambda p: -(p.value or 0))
     name_w = min(46, max(len("Przedmiot"), *(len(p.item.name) for p in shown)))
-    header = (f"{'Przedmiot':<{name_w}}  {'Ilość':>5}  {'Śr. zakup':>11}  {'Mediana':>11}  "
+    header = (f"{'Przedmiot':<{name_w}}  {'Ilość':>5}  {'Śr. zakup':>11}  {'Cena':>11}  "
               f"{'Wartość':>13}  {'Zysk/strata':>13}  {'%':>7}  {'Cena z':>11}")
     print(header)
     print("─" * len(header))
@@ -79,6 +79,8 @@ def print_positions(conn, currency: str, tz: str, show_all: bool) -> None:
             flag += "  ! nie ma na Steamie"
         elif p.item.status == "no_data":
             flag += "  ! Steam nie podał ceny"
+        if p.price_source == "estimate":
+            flag += "  ≈ szacunek (brak sprzedaży na Skinporcie)"
         print(
             f"{_short(p.item.name, name_w):<{name_w}}  {p.qty:>5}  {format_money(p.avg_cost, currency):>11}  "
             f"{format_money(p.price, currency):>11}  {format_money(p.value, currency):>13}  "
@@ -87,7 +89,10 @@ def print_positions(conn, currency: str, tz: str, show_all: bool) -> None:
         )
     s = portfolio.summarize(items)
     print("─" * len(header))
-    print(f"Wartość (mediana):     {format_money(s.value, currency)}")
+    print(f"Wartość:               {format_money(s.value, currency)}"
+          + ("  (Skinport, mediana sprzedaży)" if s.cash_priced else "  (mediana Steam)"))
+    if s.cash_priced or s.cash_estimated:
+        print(f"Wartość wg Steama:     {format_money(s.steam_value, currency)}")
     print(f"Zainwestowano:         {format_money(s.invested, currency)}")
     print(f"Zysk/strata:           {_signed(s.unrealized, currency)}  ({_pct(s.unrealized_pct)})")
     if s.realized:
@@ -281,9 +286,16 @@ def cmd_export(args, conn, *_):
     return EXIT_OK
 
 
+def _flag(name: str, default: bool = True) -> bool:
+    value = env(name, "1" if default else "0").strip().lower()
+    return value not in ("0", "no", "nie", "false", "off")
+
+
 def _worker_config(args, tz: str) -> WorkerConfig:
     return WorkerConfig(interval=args.interval, min_age_hours=args.min_age, tz=tz,
-                        catalog_url=env("CATALOG_URL", catalog.DEFAULT_URL))
+                        catalog_url=env("CATALOG_URL", catalog.DEFAULT_URL),
+                        history=_flag("HISTORY"), skinport=_flag("SKINPORT"),
+                        skinport_hours=float(env("SKINPORT_HOURS", "3")))
 
 
 def cmd_update(args, conn, currency: str, tz: str) -> int:
@@ -358,8 +370,93 @@ def cmd_status(args, conn, currency: str, tz: str) -> int:
         print(f"Wiek cen:          średnio {st['avg_age_hours']:.1f} h, najstarsza {st['max_age_hours']:.1f} h")
     print(f"Pełny obieg:       co ok. {st['cycle_hours']:.1f} h")
     c = st["counts_24h"]
-    print(f"Ostatnie 24 h:     {st['requests_24h']} zapytań (ok {c.get('ok', 0)}, błędy {c.get('error', 0)}, "
-          f"429: {c.get('ratelimited', 0)})")
+    print(f"Ostatnie 24 h:     {st['requests_24h']} zapytań (ok {c.get('ok', 0)}, historia {c.get('history', 0)}, "
+          f"błędy {c.get('error', 0) + c.get('history_error', 0)}, 429: {c.get('ratelimited', 0)})")
+    h = history.counts(conn, db.today(tz))
+    print(f"Historia cen:      {h['ok']} z {h['total']} przedmiotów (w kolejce {h['waiting']}, błędy {h['error']})"
+          + (f", waluta Steama {h['currency']}" if h["currency"] else ""))
+    sk = skinport.info(conn)
+    print(f"Skinport:          {'ostatnio ' + t(sk['updated_at']) if sk['updated_at'] else 'jeszcze nie pobrano'}"
+          f" — z ceną {sk['priced']}, bez sprzedaży {sk['missing']}" + (f"  ! {sk['error']}" if sk["error"] else ""))
+    return EXIT_OK
+
+
+def cmd_backfill(args, conn, currency: str, tz: str) -> int:
+    """Historia cen ze Steama: jeden przedmiot od razu (z wynikiem na ekranie) albo wszystkie do kolejki."""
+    if args.all:
+        n = history.reset(conn)
+        print(f"Historia w kolejce dla {n} przedmiotów. Worker pobiera ją w wolnych chwilach, "
+              f"jeden przedmiot na zapytanie (domyślnie co minutę).")
+        return EXIT_OK
+    if not args.name:
+        print("Podaj nazwę przedmiotu albo --all.", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        item = db.find_item(conn, args.name)
+    except db.ItemNotFound:
+        print(f"Nie ma przedmiotu „{args.name}”.", file=sys.stderr)
+        return EXIT_ERROR
+    except db.AmbiguousItem as err:
+        print("Pasuje kilka przedmiotów:\n  " + "\n  ".join(m.name for m in err.matches), file=sys.stderr)
+        return EXIT_ERROR
+
+    market = SteamMarket(currency=currency, delay=0, jitter=0)
+    if args.raw:
+        try:
+            result = market.price_history(item.name, item.appid)
+        except (RateLimited, SteamError) as err:
+            print(f"Steam: {err}", file=sys.stderr)
+            return EXIT_RATE_LIMITED if isinstance(err, RateLimited) else EXIT_ERROR
+        print(result.raw)
+        print("…" if len(result.raw) >= 600 else "")
+        span = f"{result.points[0].time:%Y-%m-%d} – {result.points[-1].time:%Y-%m-%d}" if result.points else "—"
+        print(f"Punktów: {len(result.points)}, waluta: {result.currency or '?'} (ecurrency {result.ecurrency}), "
+              f"okres: {span}")
+        return EXIT_OK
+
+    worker = Worker(conn, market, _worker_config(args, tz))
+    st = worker.state()
+    if st["paused_until"] > worker.clock():
+        left = int((st["paused_until"] - worker.clock()) // 60) + 1
+        print(f"Steam niedawno zablokował zapytania — poczekaj jeszcze ok. {left} min.", file=sys.stderr)
+        return EXIT_RATE_LIMITED
+    first_tx = conn.execute("SELECT MIN(date) FROM transactions WHERE item_id = ?", (item.id,)).fetchone()[0]
+    pend = history.Pending(item.id, item.appid, item.name, history.needed_from(first_tx, db.today(tz)))
+    outcome = worker.fetch_history(pend, worker.clock(), st)
+    row = conn.execute("SELECT history_error FROM items WHERE id = ?", (item.id,)).fetchone()
+    days = conn.execute("SELECT COUNT(*), MIN(day), MAX(day) FROM prices WHERE item_id = ? AND source = 'history'",
+                        (item.id,)).fetchone()
+    if outcome == "history":
+        cur = db.get_meta(conn, "history_currency") or "?"
+        conv = f", przeliczone z {cur} kursem NBP" if cur != currency else ""
+        print(f"{item.name}: zapisano {days[0]} dni historii ({days[1]} – {days[2]}){conv}.")
+        return EXIT_OK
+    if outcome == "history_none":
+        print(f"{item.name}: Steam nie ma historii sprzedaży tego przedmiotu.")
+        return EXIT_OK
+    if outcome == "ratelimited":
+        print("Steam: za dużo zapytań (429). Worker odczeka pauzę i sam spróbuje później.", file=sys.stderr)
+        return EXIT_RATE_LIMITED
+    print(f"{item.name}: nie udało się — {row['history_error']}", file=sys.stderr)
+    print("Surowa odpowiedź Steama: python -m tracker backfill \"<nazwa>\" --raw", file=sys.stderr)
+    return EXIT_ERROR
+
+
+def cmd_skinport(args, conn, currency: str, tz: str) -> int:
+    try:
+        priced, missing = skinport.refresh(conn, currency, tz=tz)
+    except skinport.SkinportError as err:
+        print(f"Skinport: {err}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"Skinport: ceny dla {priced} przedmiotów.")
+    if missing:
+        cash = db.latest_cash(conn)
+        names = [r["name"] for r in conn.execute(
+            "SELECT id, market_hash_name AS name FROM items WHERE appid = 730 ORDER BY name").fetchall()
+            if r["id"] not in cash]
+        print(f"Bez sprzedaży na Skinporcie (wycena: Steam × typowy stosunek): {missing}")
+        for n in names[:15]:
+            print(f"  {n}")
     return EXIT_OK
 
 
@@ -447,6 +544,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="stan workera")
 
+    p = sub.add_parser("backfill", help="historia cen ze Steama (sprzed uruchomienia workera)")
+    p.add_argument("name", nargs="?", help="przedmiot: pobierz jego historię od razu i pokaż wynik")
+    p.add_argument("--all", action="store_true", help="pobierz historię wszystkich od nowa (przez workera)")
+    p.add_argument("--raw", action="store_true", help="pokaż surową odpowiedź Steama (diagnostyka)")
+
+    sub.add_parser("skinport", help="pobierz teraz ceny gotówkowe ze Skinporta")
+
     p = sub.add_parser("backup", help="kopia zapasowa bazy")
     p.add_argument("--dir", default=os.environ.get("STEAM_TRACKER_BACKUP_DIR"),
                    help="folder na kopie (domyślnie backups/ obok bazy)")
@@ -457,7 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "buy": cmd_buy_sell, "add": cmd_buy_sell, "sell": cmd_buy_sell, "watch": cmd_watch, "remove": cmd_remove,
     "tx": cmd_tx, "history": cmd_history, "rename": cmd_rename, "catalog": cmd_catalog, "export": cmd_export, "import": cmd_import, "update": cmd_update, "worker": cmd_worker,
-    "web": cmd_web, "status": cmd_status, "backup": cmd_backup,
+    "web": cmd_web, "status": cmd_status, "backup": cmd_backup, "backfill": cmd_backfill, "skinport": cmd_skinport,
 }
 
 

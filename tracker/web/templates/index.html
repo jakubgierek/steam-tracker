@@ -9,6 +9,10 @@
       <span class="chip-pl {{ s.unrealized | sign }}">{% if s.unrealized > 0 %}▲{% elif s.unrealized < 0 %}▼{% endif %} {{ s.unrealized | zl_signed }} · {{ s.unrealized_pct | pct }}</span>
       <span>zysk/strata od zakupu</span>
     </div>
+    <div class="hero-note">
+      {% if s.cash_priced %}Wycena gotówkowa: mediana sprzedaży na Skinporcie · na Steamie {{ s.steam_value | zl }}
+      {% else %}Wycena: mediana transakcji na Steamie{% endif %}
+    </div>
   </div>
   <div class="hero-stats">
     <div class="stat">
@@ -40,6 +44,9 @@
   {% if s.estimated %}Szacunkowa cena zakupu: <strong>{{ s.estimated }}</strong> — popraw ją na stronie przedmiotu.{% endif %}
 </p>
 {% endif %}
+{% if s.cash_estimated and ratio %}
+<p class="info">Bez sprzedaży na Skinporcie: <strong>{{ s.cash_estimated }}</strong> {{ 'pozycja' if s.cash_estimated == 1 else 'pozycji' }} — wyceniam je ceną Steama × {{ ratio | num(2) }} (typowy stosunek Skinport/Steam w Twoim portfelu). Oznaczone „≈”.</p>
+{% endif %}
 
 <section class="card" aria-labelledby="chart-title">
   <div class="card-head">
@@ -53,13 +60,17 @@
   </div>
   {% if series %}
   <div class="legend" aria-hidden="true">
-    <span><i class="key key-value"></i>Wartość (mediana)</span>
+    <span><i class="key key-value"></i>{% if s.cash_priced %}Wartość (gotówka){% else %}Wartość (mediana Steam){% endif %}</span>
+    {% if s.cash_priced %}<span><i class="key key-lowest"></i>Wartość wg Steama</span>{% endif %}
     <span><i class="key key-invested"></i>Zainwestowano</span>
   </div>
   <div id="portfolio-chart" class="chart" role="img" aria-label="Wykres wartości portfela i zainwestowanej kwoty w czasie"></div>
+  {% if src.history_from and src.live_from and src.history_from < src.live_from %}
+  <p class="chart-note">Do {{ src.live_from | pl_date }} ceny pochodzą z historii sprzedaży Steama (dzienne mediany{% if src.history_currency and src.history_currency != currency %}, przeliczone z {{ src.history_currency }} kursem NBP z danego dnia{% endif %}){% if s.cash_priced %}, przeskalowane do cen Skinporta stosunkiem z dnia, w którym przedmiot miał obie ceny{% endif %}.</p>
+  {% endif %}
   <details class="table-view">
     <summary>Dane wykresu w tabeli</summary>
-    <div class="table-scroll"><table class="data"><thead><tr><th>Dzień</th><th class="num">Wartość</th><th class="num">Zainwestowano</th><th class="num">Zysk/strata</th></tr></thead><tbody id="portfolio-table"></tbody></table></div>
+    <div class="table-scroll"><table class="data"><thead><tr><th>Dzień</th><th class="num">Wartość</th>{% if s.cash_priced %}<th class="num">Wg Steama</th>{% endif %}<th class="num">Zainwestowano</th><th class="num">Zysk/strata</th></tr></thead><tbody id="portfolio-table"></tbody></table></div>
   </details>
   <script type="application/json" id="series-data">{{ series | tojson }}</script>
   {% else %}
@@ -113,7 +124,7 @@
           </td>
           <td class="num m-hide" data-v="{{ p.qty }}">{{ p.qty if p.tx_count else '—' }}</td>
           <td class="num m-hide" data-v="{{ p.avg_cost or 0 }}">{{ p.avg_cost | zl }}</td>
-          <td class="num m-hide" data-v="{{ p.price or 0 }}">{{ p.price | zl }}{% if p.price_source == 'lowest' %}<sup title="brak mediany — najniższa oferta">*</sup>{% endif %}</td>
+          <td class="num m-hide" data-v="{{ p.price or 0 }}"{% if p.price_source == 'skinport' %} title="Skinport: mediana sprzedaży {{ p.cash.win }} ({{ p.cash.volume }} szt.) · Steam: {{ p.steam_price | zl }}"{% elif p.price_source == 'estimate' %} title="Szacunek: Steam {{ p.steam_price | zl }} × {{ p.ratio | num(2) }} — brak sprzedaży na Skinporcie"{% endif %}>{% if p.price_source == 'estimate' %}<span class="approx" aria-label="szacunek">≈</span>{% endif %}{{ p.price | zl }}{% if p.price_source == 'lowest' %}<sup title="brak mediany — najniższa oferta">*</sup>{% endif %}</td>
           <td class="num strong" data-v="{{ p.value or 0 }}">{{ p.value | zl }}{% if p.unrealized is not none %}<span class="m-only small {{ p.unrealized | sign }}">{{ p.unrealized | zl_signed }} · {{ p.unrealized_pct | pct }}</span>{% endif %}</td>
           <td class="num m-hide {{ p.unrealized | sign }}" data-v="{{ p.unrealized or 0 }}">{{ p.unrealized | zl_signed }}</td>
           <td class="num m-hide {{ p.unrealized_pct | sign }}" data-v="{{ p.unrealized_pct or 0 }}">{{ p.unrealized_pct | pct }}</td>
@@ -134,7 +145,7 @@
 <script src="/static/chart.js?v={{ version }}"></script>
 <script src="/static/app.js?v={{ version }}"></script>
 <script>
-  StPanel.portfolio({ symbol: {{ symbol | tojson }} });
+  StPanel.portfolio({ symbol: {{ symbol | tojson }}, steam: {{ (summary.cash_priced > 0) | tojson }} });
   StPanel.positionsTable();
 </script>
 {% endblock %}

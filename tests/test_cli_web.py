@@ -114,7 +114,7 @@ class WebTests(unittest.TestCase):
         self.assertIn('id="series-data"', r.text)
         self.assertIn("Worker nie działa", r.text)
         data = self.client.get("/api/series").json()
-        self.assertEqual(data["series"][0]["d"], "2026-12-10")
+        self.assertEqual(data["series"][0]["d"], "2026-12-01")  # od pierwszego zakupu
         self.assertEqual(data["series"][-1]["v"], 11600)
 
     def test_item_page_and_transactions(self):

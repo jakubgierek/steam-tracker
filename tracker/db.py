@@ -2,6 +2,10 @@
 
 Kwoty są w groszach (liczby całkowite). Czasy techniczne są w UTC (ISO 8601),
 a daty transakcji i dzień pobrania ceny (`prices.day`) — w lokalnej strefie czasowej.
+
+Ceny Steama mają dwa źródła (`prices.source`): `live` — pobrane przez workera, i `history` —
+dzienne mediany z historii Steama dla dni, w których worker jeszcze nie działał.
+Ceny z rynku za prawdziwe pieniądze (Skinport) są osobno, w `cash_prices`: jedna na dzień.
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_TZ = "Europe/Warsaw"
 
 SCHEMA = """
@@ -34,6 +38,12 @@ CREATE TABLE IF NOT EXISTS items (
     fail_count       INTEGER NOT NULL DEFAULT 0,      -- nieudane próby z rzędu
     last_error       TEXT,
     force_refresh    INTEGER NOT NULL DEFAULT 0,      -- 1 = pobierz jak najszybciej
+    history_status   TEXT,                            -- NULL = czeka | ok | none | error
+    history_from     TEXT,                            -- od jakiego dnia pobrano historię
+    history_at       TEXT,                            -- kiedy (UTC)
+    history_next_try TEXT,                            -- po błędzie: nie wcześniej niż (UTC)
+    history_fails    INTEGER NOT NULL DEFAULT 0,
+    history_error    TEXT,
     UNIQUE (appid, market_hash_name)
 );
 
@@ -59,7 +69,8 @@ CREATE TABLE IF NOT EXISTS prices (
     currency    TEXT    NOT NULL,
     lowest      INTEGER,            -- najniższa oferta, w groszach
     median      INTEGER,            -- mediana transakcji, w groszach
-    volume      INTEGER             -- liczba sprzedaży
+    volume      INTEGER,            -- liczba sprzedaży
+    source      TEXT    NOT NULL DEFAULT 'live'   -- live | history
 );
 
 CREATE INDEX IF NOT EXISTS idx_prices_item_time ON prices (item_id, fetched_at);
@@ -84,7 +95,37 @@ CREATE TABLE IF NOT EXISTS catalog (
 );
 
 CREATE INDEX IF NOT EXISTS idx_catalog_lower ON catalog (name_lower);
+
+CREATE TABLE IF NOT EXISTS cash_prices (
+    item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    day         TEXT    NOT NULL,   -- YYYY-MM-DD (czas lokalny)
+    fetched_at  TEXT    NOT NULL,   -- UTC
+    currency    TEXT    NOT NULL,
+    price       INTEGER NOT NULL,   -- mediana sprzedaży, w groszach
+    volume      INTEGER,            -- liczba sprzedaży w oknie
+    win         TEXT,               -- okno mediany: 7d | 30d | 90d
+    source      TEXT    NOT NULL DEFAULT 'skinport',
+    PRIMARY KEY (item_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS fx_rates (
+    code  TEXT NOT NULL,   -- USD, EUR… (kurs średni NBP, tabela A)
+    day   TEXT NOT NULL,   -- YYYY-MM-DD
+    rate  REAL NOT NULL,   -- ile PLN za 1 jednostkę
+    PRIMARY KEY (code, day)
+);
 """
+
+# kolumny dodane w kolejnych wersjach — starsza baza dostaje je przez ALTER TABLE
+_ADDED_COLUMNS = [
+    ("items", "history_status", "TEXT"),
+    ("items", "history_from", "TEXT"),
+    ("items", "history_at", "TEXT"),
+    ("items", "history_next_try", "TEXT"),
+    ("items", "history_fails", "INTEGER NOT NULL DEFAULT 0"),
+    ("items", "history_error", "TEXT"),
+    ("prices", "source", "TEXT NOT NULL DEFAULT 'live'"),
+]
 
 
 # ---------- modele ----------
@@ -193,6 +234,12 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in _ADDED_COLUMNS:
+        if column not in _columns(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def _migrate(conn: sqlite3.Connection, path: Path, tz: str) -> None:
     if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
         return
@@ -212,6 +259,7 @@ def _migrate(conn: sqlite3.Connection, path: Path, tz: str) -> None:
             _migrate_v1(conn, tz)
         else:
             _create_schema(conn)
+            _add_missing_columns(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
@@ -383,12 +431,15 @@ def rename_item(conn: sqlite3.Connection, item_id: int, new_name: str, appid: in
             target = other["id"]
             for table in ("transactions", "prices", "fetch_log"):
                 conn.execute(f"UPDATE {table} SET item_id = ? WHERE item_id = ?", (target, item_id))
+            conn.execute("DELETE FROM cash_prices WHERE item_id = ?", (item_id,))
             conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
             conn.execute(
                 "UPDATE items SET force_refresh = 1, next_try_at = NULL, status = 'ok', fail_count = 0, "
                 "last_error = NULL WHERE id = ?",
                 (target,),
             )
+            # dwie historie Steama nakładają się — pobierzemy ją od nowa dla połączonego przedmiotu
+            conn.execute("DELETE FROM prices WHERE item_id = ? AND source = 'history'", (target,))
         else:
             target = item_id
             conn.execute(
@@ -396,6 +447,19 @@ def rename_item(conn: sqlite3.Connection, item_id: int, new_name: str, appid: in
                 "last_error = NULL, force_refresh = 1 WHERE id = ?",
                 (new_name, appid, item_id),
             )
+            conn.execute("DELETE FROM prices WHERE item_id = ? AND source = 'history'", (target,))
+        conn.execute(
+            "UPDATE items SET history_status = NULL, history_from = NULL, history_at = NULL, "
+            "history_next_try = NULL, history_fails = 0, history_error = NULL WHERE id = ?",
+            (target,),
+        )
+        if other is None or other["id"] == item_id:
+            # ceny Skinporta były dla starej nazwy — przyjdą nowe przy najbliższym odświeżeniu
+            conn.execute("DELETE FROM cash_prices WHERE item_id = ?", (target,))
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('skinport_refresh_requested', '1') "
+            "ON CONFLICT (key) DO UPDATE SET value = '1'"
+        )
         bump_revision(conn)
     return target
 
@@ -496,13 +560,15 @@ def remove_empty_prices(conn: sqlite3.Connection) -> int:
         cur = conn.execute("DELETE FROM prices WHERE lowest IS NULL AND median IS NULL")
         if cur.rowcount:
             conn.execute(
-                "UPDATE items SET last_ok_at = (SELECT MAX(fetched_at) FROM prices WHERE prices.item_id = items.id)"
+                "UPDATE items SET last_ok_at = (SELECT MAX(fetched_at) FROM prices "
+                "WHERE prices.item_id = items.id AND source = 'live')"
             )
     return cur.rowcount
 
 
 def price_history(conn: sqlite3.Connection, item_id: int, limit: int | None = None) -> list[sqlite3.Row]:
-    sql = "SELECT fetched_at, day, currency, lowest, median, volume FROM prices WHERE item_id = ? ORDER BY fetched_at DESC, id DESC"
+    sql = ("SELECT fetched_at, day, currency, lowest, median, volume, source FROM prices WHERE item_id = ? "
+           "ORDER BY fetched_at DESC, id DESC")
     args: tuple = (item_id,)
     if limit:
         sql += " LIMIT ?"
@@ -510,12 +576,48 @@ def price_history(conn: sqlite3.Connection, item_id: int, limit: int | None = No
     return conn.execute(sql, args).fetchall()
 
 
-def daily_closes(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    """Ostatnia cena każdego przedmiotu w każdym dniu."""
+def daily_closes(conn: sqlite3.Connection, item_id: int | None = None) -> list[sqlite3.Row]:
+    """Ostatnia cena Steama każdego przedmiotu w każdym dniu."""
+    where, args = ("WHERE item_id = ?", (item_id,)) if item_id is not None else ("", ())
     return conn.execute(
-        "SELECT item_id, day, lowest, median FROM prices WHERE id IN "
-        "(SELECT MAX(id) FROM prices GROUP BY item_id, day) ORDER BY day"
+        "SELECT item_id, day, lowest, median, volume, source FROM prices WHERE id IN "
+        f"(SELECT MAX(id) FROM prices {where} GROUP BY item_id, day) ORDER BY day, item_id",
+        args,
     ).fetchall()
+
+
+# ---------- ceny gotówkowe (Skinport) ----------
+
+
+def save_cash_prices(conn: sqlite3.Connection, rows: list[tuple[int, int, int | None, str]], currency: str,
+                     when: datetime | None = None, tz: str = DEFAULT_TZ) -> None:
+    """rows: (item_id, cena w groszach, liczba sprzedaży, okno). Jedna cena na dzień — nowsza zastępuje."""
+    when = when or now_utc()
+    day = local_day(when, tz)
+    with conn:
+        conn.executemany(
+            "INSERT INTO cash_prices (item_id, day, fetched_at, currency, price, volume, win) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (item_id, day) DO UPDATE SET "
+            "fetched_at = excluded.fetched_at, currency = excluded.currency, price = excluded.price, "
+            "volume = excluded.volume, win = excluded.win",
+            [(item_id, day, iso(when), currency, price, volume, win) for item_id, price, volume, win in rows],
+        )
+
+
+def cash_rows(conn: sqlite3.Connection, item_id: int | None = None) -> list[sqlite3.Row]:
+    where, args = ("WHERE item_id = ?", (item_id,)) if item_id is not None else ("", ())
+    return conn.execute(
+        f"SELECT item_id, day, fetched_at, price, volume, win FROM cash_prices {where} ORDER BY day, item_id", args
+    ).fetchall()
+
+
+def latest_cash(conn: sqlite3.Connection) -> dict[int, sqlite3.Row]:
+    rows = conn.execute(
+        "SELECT c.item_id, c.day, c.fetched_at, c.price, c.volume, c.win FROM cash_prices c "
+        "JOIN (SELECT item_id, MAX(day) AS day FROM cash_prices GROUP BY item_id) m "
+        "ON m.item_id = c.item_id AND m.day = c.day"
+    ).fetchall()
+    return {r["item_id"]: r for r in rows}
 
 
 # ---------- log pobrań ----------

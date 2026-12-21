@@ -46,13 +46,23 @@
   </div>
   <div class="tile">
     <div class="tile-label">Cena teraz</div>
-    <div class="tile-value">{{ pos.price | zl }}</div>
-    <div class="tile-sub">{% if pos.price_source == 'lowest' %}najniższa oferta (brak mediany){% else %}najniższa oferta: {{ item.lowest | zl }}{% endif %}</div>
+    <div class="tile-value">{% if pos.price_source == 'estimate' %}≈ {% endif %}{{ pos.price | zl }}</div>
+    <div class="tile-sub">
+      {% if pos.price_source == 'skinport' %}Skinport, mediana {{ pos.cash.win }} · {{ pos.cash.volume }} sprzedaży
+      {% elif pos.price_source == 'estimate' %}szacunek: Steam × {{ pos.ratio | num(2) }} (brak sprzedaży na Skinporcie)
+      {% elif pos.price_source == 'lowest' %}najniższa oferta na Steamie (brak mediany)
+      {% else %}mediana Steam · najniższa oferta: {{ item.lowest | zl }}{% endif %}
+    </div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Cena na Steamie</div>
+    <div class="tile-value">{{ pos.steam_price | zl }}</div>
+    <div class="tile-sub">{% if item.fetched_at %}{{ item.fetched_at | ago }}{% else %}czeka na pierwszą cenę{% endif %}{% if item.volume is not none %} · {{ item.volume }} sprzedaży/24 h{% endif %}{% if pos.price_source in ('skinport', 'estimate') and pos.steam_price %} · najniższa {{ item.lowest | zl }}{% endif %}</div>
   </div>
   <div class="tile">
     <div class="tile-label">Wartość</div>
     <div class="tile-value">{{ pos.value | zl }}</div>
-    <div class="tile-sub">{% if item.fetched_at %}cena {{ item.fetched_at | ago }}{% else %}czeka na pierwszą cenę{% endif %}{% if item.volume is not none %} · {{ item.volume }} sprzedaży/24 h{% endif %}</div>
+    <div class="tile-sub">{% if pos.price_source in ('skinport', 'estimate') %}na Steamie {{ pos.steam_value | zl }}{% elif item.fetched_at %}cena {{ item.fetched_at | ago }}{% else %}czeka na pierwszą cenę{% endif %}</div>
   </div>
   <div class="tile">
     <div class="tile-label">Zysk / strata</div>
@@ -72,15 +82,27 @@
     </div>
   </div>
   {% if prices %}
+  {% set m = price_meta %}
   <div class="legend" aria-hidden="true">
+    {% if m.cash_from %}
+    <span><i class="key key-value"></i>Wycena (Skinport)</span>
+    <span><i class="key key-lowest"></i>Mediana na Steamie</span>
+    {% else %}
     <span><i class="key key-value"></i>Mediana transakcji</span>
     <span><i class="key key-lowest"></i>Najniższa oferta</span>
+    {% endif %}
     {% if pos.avg_cost %}<span><i class="key key-invested"></i>Twoja śr. cena zakupu</span>{% endif %}
   </div>
   <div id="price-chart" class="chart" role="img" aria-label="Wykres ceny przedmiotu w czasie"></div>
+  {% if m.history_from or (m.cash_from and m.estimated) %}
+  <p class="chart-note">
+    {% if m.history_from %}Od {{ m.history_from | pl_date }}{% if m.live_from %} do {{ m.live_from | pl_date }}{% endif %}: dzienne mediany z historii sprzedaży Steama{% if hist_currency and hist_currency != currency %}, przeliczone z {{ hist_currency }} kursem NBP{% endif %}.{% endif %}
+    {% if m.cash_from and m.estimated %}Przed {{ m.cash_from | pl_date }} wycena to mediana Steama × {{ m.ratio | num(2) }} ({% if m.ratio_kind == 'item' %}stosunek Skinport/Steam tego przedmiotu z pierwszego dnia z obiema cenami{% else %}typowy stosunek Skinport/Steam w portfelu{% endif %}).{% endif %}
+  </p>
+  {% endif %}
   <details class="table-view">
     <summary>Historia cen w tabeli</summary>
-    <div class="table-scroll"><table class="data"><thead><tr><th>Pobrano</th><th class="num">Mediana</th><th class="num">Najniższa</th><th class="num">Sprzedaż</th></tr></thead><tbody id="price-table"></tbody></table></div>
+    <div class="table-scroll"><table class="data"><thead><tr><th>Dzień</th>{% if m.cash_from %}<th class="num">Wycena</th>{% endif %}<th class="num">Mediana Steam</th><th class="num">Najniższa</th><th class="num">Sprzedaż</th></tr></thead><tbody id="price-table"></tbody></table></div>
   </details>
   <script type="application/json" id="price-data">{{ {"prices": prices, "avg": pos.avg_cost} | tojson }}</script>
   {% else %}

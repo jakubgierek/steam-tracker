@@ -77,8 +77,11 @@ class PositionsAndSeriesTests(unittest.TestCase):
 
         series = portfolio.daily_series(self.conn, today="2026-12-05")
         days = [p.day for p in series]
-        self.assertEqual(days, ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05"])
+        self.assertEqual(days[0], "2026-11-20")  # od pierwszego zakupu, nie od pierwszej ceny
+        self.assertEqual(days[-5:], ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05"])
+        self.assertEqual(len(days), 16)
         by_day = {p.day: p for p in series}
+        self.assertEqual((by_day["2026-11-20"].value, by_day["2026-11-20"].invested), (2000, 2000))  # bez ceny: koszt
         self.assertEqual((by_day["2026-12-01"].value, by_day["2026-12-01"].invested), (2600, 2000))
         self.assertEqual((by_day["2026-12-02"].value, by_day["2026-12-02"].invested), (2600 + 3000, 5000))
         # sprzedaż 1 szt. po 20 zł, średni koszt 10 zł -> zrealizowane +10 zł

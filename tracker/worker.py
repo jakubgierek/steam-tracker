@@ -8,7 +8,9 @@ Zasady:
   * błąd sieci lub Steama: ponowienie tego przedmiotu po 30 s, 1 min, 2 min, 5 min… (max co 1 h);
     kilka błędów z rzędu = krótka pauza całego workera,
   * 429 (za dużo zapytań): pauza 15 min, potem 30 min, 1 h… (max 6 h) i wolniejsze tempo,
-    które po dobie bez blokady wraca do normy.
+    które po dobie bez blokady wraca do normy,
+  * w wolnych chwilach (żadna cena nie czeka) pobiera raz na przedmiot historię cen ze Steama
+    w tym samym tempie — z niej jest wykres sprzed uruchomienia workera.
 
 Stan (pauzy, tempo, ostatnie zapytanie) jest w bazie, więc restart nie zaczyna od nowa
 i nie pyta Steama w trakcie blokady.
@@ -24,7 +26,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from . import catalog, db, portfolio
+from . import catalog, db, fx, history, portfolio, skinport
 from .money import format_money
 from .steam import RateLimited, SteamError, SteamMarket
 
@@ -48,6 +50,11 @@ class WorkerConfig:
     catalog_url: str = catalog.DEFAULT_URL  # katalog nazw przedmiotów (nie Steam)
     catalog_max_age_days: float = 7.0
     catalog_retry_hours: float = 6.0
+    history: bool = True  # pobieraj historię cen w wolnych chwilach
+    skinport: bool = True  # wycena gotówkowa ze Skinporta
+    skinport_hours: float = 3.0  # co ile godzin odświeżać ceny Skinporta
+    skinport_retry_minutes: float = 30.0
+    history_error_pause: float = 3600.0  # tyle błędów historii z rzędu = przerwa w historii
 
 
 def _ts(clock_value: float) -> datetime:
@@ -71,6 +78,7 @@ class Worker:
         self._last_prune = 0.0
         self._last_heartbeat = 0.0
         self._last_catalog_check = 0.0
+        self._last_skinport_check = 0.0
 
     # ----- stan w bazie -----
 
@@ -157,10 +165,94 @@ class Worker:
 
         pos, wait = self.pick(now)
         if pos is None:
-            return wait
+            item = self.pick_history(now)
+            if item is None:
+                return wait
+            self.fetch_history(item, now, st)
+            return 0.0
 
         self.fetch(pos, now, st)
         return 0.0
+
+    def pick_history(self, now: float) -> history.Pending | None:
+        if not self.config.history or self._state_float("worker_history_paused_until") > now:
+            return None
+        items = history.pending(self.conn, _ts(now), db.local_day(_ts(now), self.config.tz))
+        return items[0] if items else None
+
+    def _rate_limited(self, item_id: int, now: float, st: dict[str, float], err: Exception) -> str:
+        now_dt = _ts(now)
+        streak = int(st["ratelimit_streak"]) + 1
+        pause = min(self.config.ratelimit_pause * 2 ** (streak - 1), self.config.ratelimit_pause_max)
+        # Zwalniamy tylko, gdy blokada przyszła w trakcie ciągłego pobierania. Po długiej ciszy
+        # (np. pierwsze zapytanie od 12 h) to nie nasze tempo ją wywołało — wtedy sama pauza.
+        gap = now - st["last_request_at"] if st["last_request_at"] else None
+        busy = gap is not None and gap <= 3 * self.config.interval * st["slowdown"]
+        values = {"paused_until": now + pause, "ratelimit_streak": streak, "last_ratelimit_at": now}
+        if busy:
+            values["slowdown"] = min(st["slowdown"] * 1.5, self.config.max_slowdown)
+            values["slowdown_changed_at"] = now
+        with self.conn:
+            db.log_fetch(self.conn, now_dt, item_id, "ratelimited", f"pauza {int(pause // 60)} min")
+            self.conn.execute("UPDATE items SET last_try_at = ? WHERE id = ?", (db.iso(now_dt), item_id))
+        self._set_state(**values)
+        log.warning("Steam: za dużo zapytań (429) — pauza %d min, tempo co %d s%s. %s",
+                    pause // 60, self.config.interval * values.get("slowdown", st["slowdown"]),
+                    " (zwolnione)" if busy else "", err)
+        return "ratelimited"
+
+    def fetch_history(self, item: history.Pending, now: float, st: dict[str, float]) -> str:
+        """Jedno zapytanie o historię cen przedmiotu i zapis dziennych median."""
+        now_dt = _ts(now)
+        conn = self.conn
+        today = db.local_day(now_dt, self.config.tz)
+        self._set_state(last_request_at=now)
+        try:
+            result = self.market.price_history(item.name, item.appid)
+        except RateLimited as err:
+            return self._rate_limited(item.id, now, st, err)
+        except SteamError as err:
+            return self._history_failed(item, now_dt, str(err))
+
+        if not result.points:
+            history.mark(conn, item.id, "none", now_dt, error="Steam nie ma historii sprzedaży")
+            with conn:
+                db.log_fetch(conn, now_dt, item.id, "history", "brak historii na Steamie")
+            self._set_state(history_error_streak=0, ratelimit_streak=0)
+            log.info("Historia: %s — Steam nie ma historii sprzedaży", item.name)
+            return "history_none"
+        try:
+            saved = history.save(conn, item.id, result, self.currency, item.from_day, today)
+        except fx.FxError as err:
+            return self._history_failed(item, now_dt, f"kurs NBP: {err}")
+
+        history.mark(conn, item.id, "ok", now_dt, from_day=item.from_day)
+        if result.currency:
+            db.set_meta(conn, {"history_currency": result.currency})
+        conv = f" ({result.currency}→{self.currency})" if result.currency and result.currency != self.currency else ""
+        first = result.points[0].time.date().isoformat()
+        with conn:
+            db.log_fetch(conn, now_dt, item.id, "history", f"{saved} dni{conv}, na Steamie od {first}")
+        self._set_state(history_error_streak=0, ratelimit_streak=0, error_streak=0)
+        log.info("Historia: %s — zapisano %d dni%s", item.name, saved, conv)
+        return "history"
+
+    def _history_failed(self, item: history.Pending, now_dt: datetime, error: str) -> str:
+        fails = history.fails(self.conn, item.id) + 1
+        history.mark(self.conn, item.id, "error", now_dt, error=error, fails=fails)
+        with self.conn:
+            db.log_fetch(self.conn, now_dt, item.id, "history_error", error)
+        streak = int(self._state_float("worker_history_error_streak")) + 1
+        values: dict[str, float] = {"history_error_streak": streak}
+        if streak >= self.config.error_streak_limit:
+            # metoda historii mogła się zmienić — nie męczymy Steama co minutę
+            values["history_paused_until"] = now_dt.timestamp() + self.config.history_error_pause
+            values["history_error_streak"] = 0
+            log.warning("Historia: %d błędów z rzędu — przerwa w historii na %d min (%s)",
+                        streak, self.config.history_error_pause // 60, error)
+        self._set_state(**values)
+        log.info("Historia: %s — błąd: %s", item.name, error)
+        return "history_error"
 
     def fetch(self, pos: portfolio.Position, now: float, st: dict[str, float]) -> str:
         item = pos.item
@@ -171,24 +263,7 @@ class Worker:
         try:
             result = self.market.price(item.name, item.appid)
         except RateLimited as err:
-            streak = int(st["ratelimit_streak"]) + 1
-            pause = min(self.config.ratelimit_pause * 2 ** (streak - 1), self.config.ratelimit_pause_max)
-            # Zwalniamy tylko, gdy blokada przyszła w trakcie ciągłego pobierania. Po długiej ciszy
-            # (np. pierwsze zapytanie od 12 h) to nie nasze tempo ją wywołało — wtedy sama pauza.
-            gap = now - st["last_request_at"] if st["last_request_at"] else None
-            busy = gap is not None and gap <= 3 * self.config.interval * st["slowdown"]
-            values = {"paused_until": now + pause, "ratelimit_streak": streak, "last_ratelimit_at": now}
-            if busy:
-                values["slowdown"] = min(st["slowdown"] * 1.5, self.config.max_slowdown)
-                values["slowdown_changed_at"] = now
-            with conn:
-                db.log_fetch(conn, now_dt, item.id, "ratelimited", f"pauza {int(pause // 60)} min")
-                conn.execute("UPDATE items SET last_try_at = ? WHERE id = ?", (db.iso(now_dt), item.id))
-            self._set_state(**values)
-            log.warning("Steam: za dużo zapytań (429) — pauza %d min, tempo co %d s%s. %s",
-                        pause // 60, self.config.interval * values.get("slowdown", st["slowdown"]),
-                        " (zwolnione)" if busy else "", err)
-            return "ratelimited"
+            return self._rate_limited(item.id, now, st, err)
         except SteamError as err:
             fails = item.fail_count + 1
             retry = RETRY_STEPS[min(fails, len(RETRY_STEPS)) - 1]
@@ -286,6 +361,7 @@ class Worker:
             while not self._stop.is_set():
                 self._heartbeat()
                 self.maybe_refresh_catalog()
+                self.maybe_refresh_skinport()
                 try:
                     wait = self.step()
                 except sqlite3.OperationalError as err:  # np. chwilowo zablokowana baza
@@ -321,6 +397,23 @@ class Worker:
             log.warning("Katalog: %s", err)
             return False
         log.info("Katalog przedmiotów: %d nazw", n)
+        return True
+
+    def maybe_refresh_skinport(self, session=None) -> bool:
+        """Co kilka godzin (albo na życzenie z panelu) pobiera ceny ze Skinporta — inny serwer niż Steam."""
+        now = self.clock()
+        if not self.config.skinport or now - self._last_skinport_check < 60:
+            return False
+        self._last_skinport_check = now
+        if not skinport.needs_refresh(self.conn, self.config.skinport_hours, self.config.skinport_retry_minutes):
+            return False
+        try:
+            priced, missing = skinport.refresh(self.conn, self.currency, session, self.config.tz)
+        except skinport.SkinportError as err:
+            log.warning("Skinport: %s", err)
+            return False
+        log.info("Skinport: ceny dla %d przedmiotów%s", priced,
+                 f", {missing} bez sprzedaży na Skinporcie (szacunek ze Steama)" if missing else "")
         return True
 
     def _heartbeat(self) -> None:

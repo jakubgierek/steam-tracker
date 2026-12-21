@@ -10,7 +10,7 @@ class WorkerTests(unittest.TestCase):
         self.tmp = TempDB()
         self.conn = self.tmp.connect()
         self.clock = Clock()
-        self.config = WorkerConfig(interval=60, min_age_hours=12)
+        self.config = WorkerConfig(interval=60, min_age_hours=12, history=False, skinport=False)
 
     def tearDown(self):
         self.conn.close()
@@ -220,7 +220,7 @@ class WorkerTests(unittest.TestCase):
     def test_run_until_idle(self):
         for i in range(3):
             self.buy(f"I{i}", 1, 100)
-        cfg = WorkerConfig(interval=0, min_age_hours=1)
+        cfg = WorkerConfig(interval=0, min_age_hours=1, history=False, skinport=False)
         seen = []
         w = Worker(self.conn, FakeMarket([PriceResult(True, 1, 1, 1), RateLimited("429")]), cfg, clock=self.clock)
         code = w.run_until_idle(lambda pos, outcome: seen.append(outcome))

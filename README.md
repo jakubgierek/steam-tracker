@@ -1,12 +1,14 @@
 # Steam Tracker
 
-Prywatny tracker inwestycji w przedmioty ze **Steam Community Market**. Zapisujesz swoje zakupy (ilość, cena, data), a program sam pobiera aktualne ceny ze Steama, liczy wartość kolekcji, zysk i stratę oraz rysuje wykres wartości w czasie.
+Prywatny tracker inwestycji w przedmioty CS2 (i inne ze **Steam Community Market**). Zapisujesz swoje zakupy (ilość, cena, data), a program sam pobiera ceny, liczy wartość kolekcji za prawdziwe pieniądze, zysk i stratę oraz rysuje wykres wartości w czasie — także wstecz, od dnia zakupu.
 
 ![Panel Steam Trackera (dane przykładowe)](docs/panel.png)
 
 ## Co potrafi
 
-- **Panel www** z wykresem wartości kolekcji na tle zainwestowanej kwoty, zyskiem/stratą w zł i %, zmianą od wczoraj, zyskiem ze sprzedaży i tabelą wszystkich pozycji (sortowanie, wyszukiwarka). Działa też na telefonie, w jasnym i ciemnym motywie.
+- **Panel www** z wykresem wartości kolekcji na tle zainwestowanej kwoty i wartości wg Steama, zyskiem/stratą w zł i %, zmianą od wczoraj, zyskiem ze sprzedaży i tabelą wszystkich pozycji (sortowanie, wyszukiwarka). Działa też na telefonie.
+- **Wycena gotówkowa ze Skinporta.** Ceny na Steamie są w środkach portfela Steam, których nie da się wypłacić, więc są o 20–30% wyższe niż na rynkach płacących gotówką (CSFloat, Skinport). Wartość portfela i zysk liczone są po medianie sprzedaży na Skinporcie; wartość wg Steama widać obok.
+- **Wykres od dnia zakupu.** Worker pobiera raz dla każdego przedmiotu historię sprzedaży ze Steama (dziennie, od pojawienia się przedmiotu na rynku), więc zakupy sprzed lat od razu mają wykres.
 - **Worker**, który pobiera ceny bez przerwy, równym tempem przez całą dobę. Każdy przedmiot dostaje nową cenę najczęściej co 12 h. Gdy pobranie się nie uda, ponawia je po kilkudziesięciu sekundach, a gdy Steam zablokuje zapytania, robi przerwę.
 - **Każdy zakup zapisuje się osobno**, więc dokupienie tego samego przedmiotu po innej cenie liczy się poprawnie (średnia cena zakupu). Sprzedaż daje zysk zrealizowany.
 - **Podpowiadanie nazw** z katalogu wszystkich przedmiotów CS2 (ponad 46 tys., z obrazkami): wpisujesz „redline ft” albo „karambit doppler fn” i wybierasz z listy. Nazwy wpisane z inną wielkością liter poprawiają się same, a literówki są wyłapywane z podpowiedzią poprawnej nazwy.
@@ -227,13 +229,16 @@ rm -rf ~/steam-tracker        # usuwa też bazę — najpierw zrób kopię, jeś
 
 | | |
 |---|---|
-| **Wycena** | mediana ostatnich transakcji na Steamie; gdy jej nie ma — najniższa oferta |
+| **Wycena** | mediana sprzedaży na Skinporcie z 7 dni (przy małym ruchu: z 30 albo 90 dni) |
+| **Bez sprzedaży na Skinporcie** | cena Steama × typowy stosunek Skinport/Steam w Twoim portfelu, oznaczona „≈” |
+| **Cena Steama** | mediana ostatnich transakcji na Steamie; gdy jej nie ma — najniższa oferta |
+| **Przeszłość na wykresie** | dzienne mediany z historii Steama (przeliczone kursem NBP, jeśli Steam podał je w innej walucie), przeskalowane do cen Skinporta stosunkiem z pierwszego dnia, w którym przedmiot miał obie ceny |
 | **Zainwestowano** | koszt sztuk, które nadal masz (średnia cena zakupu × ilość) |
 | **Zysk / strata** | wartość − zainwestowano |
 | **Zrealizowany** | przy sprzedaży: (cena sprzedaży − średnia cena zakupu) × sprzedane sztuki |
 | **Brak ceny** | przedmiot przed pierwszym pobraniem liczony jest po cenie zakupu (zysk 0), żeby wykres nie skakał |
 
-Przy sprzedaży wpisuj kwotę, którą faktycznie dostałeś za sztukę (po prowizji Steama). Kwoty są przechowywane w groszach (liczby całkowite), więc nie ma błędów zaokrągleń.
+Prowizja przy sprzedaży nie jest odejmowana od wartości — to cena, po której przedmiot się sprzedaje. Przy sprzedaży wpisuj kwotę, którą faktycznie dostałeś za sztukę (po prowizji rynku). Kwoty są przechowywane w groszach (liczby całkowite), więc nie ma błędów zaokrągleń.
 
 ## Katalog przedmiotów
 
@@ -265,6 +270,24 @@ Jak często odświeżane są ceny przy domyślnym tempie:
 | 3 000 | średnio co ~50 h (droższe częściej) |
 
 Aktualny stan widać w panelu na stronie **Status**: tempo, wiek cen, błędy i ostatnie zapytania. Przedmioty sprzedane w całości nie są już odpytywane.
+
+## Wycena gotówkowa (Skinport)
+
+Skinport ma publiczne API bez klucza, z cenami od razu w PLN: jedno zapytanie zwraca medianę sprzedaży wszystkich przedmiotów CS2 z ostatnich 24 h, 7, 30 i 90 dni. Worker odświeża je co 3 h (`STEAM_TRACKER_SKINPORT_HOURS`). To inny serwer niż Steam, więc nie zużywa limitu Steama. Na stronie **Status** jest przycisk „Pobierz teraz”, a w terminalu `python -m tracker skinport`.
+
+- Skinport wymaga kompresji Brotli — pakiet `brotli` instaluje się z `requirements.txt`.
+- Dla Dopplerów i innych przedmiotów z fazami Skinport podaje ceny każdej fazy osobno; bez wpisu ogólnego tracker bierze medianę faz ważoną liczbą sprzedaży (nie wie, jaką fazę masz).
+- Ceny Skinporta są zwykle blisko CSFloata (czasem o kilka procent wyżej).
+- Wyłączenie: `STEAM_TRACKER_SKINPORT=0` — wtedy wycena jest po cenach Steama.
+
+## Historia cen sprzed uruchomienia
+
+Nowy rynek Steama (od listopada 2026) ma metodę `market/actions?q=QueryPriceHistory`, która bez logowania zwraca całą historię sprzedaży przedmiotu: dziennie, a z ostatnich ~30 dni co godzinę. Worker pobiera ją **raz dla każdego przedmiotu, w wolnych chwilach** (gdy żadna cena nie czeka), w tym samym tempie co zwykłe zapytania. Zapisuje dzienne mediany od tygodnia przed pierwszym zakupem (minimum rok wstecz), tylko w dni, w których worker sam nie pobrał ceny.
+
+- Steam podaje historię w walucie zależnej od kraju serwera (np. USD) i nie da się jej wybrać. Tracker przelicza ją kursem średnim NBP z danego dnia ([api.nbp.pl](https://api.nbp.pl), bez klucza); w weekendy i święta obowiązuje ostatni wcześniejszy kurs. Pobrane kursy zostają w bazie.
+- Dodanie zakupu starszego niż pobrana historia sprawia, że worker pobierze ją jeszcze raz.
+- Postęp i błędy widać na stronie **Status** („Historia cen ze Steama”). Ręcznie: `python -m tracker backfill "Clutch Case"` (od razu, z wynikiem), `--all` (wszystko od nowa), `--raw` (surowa odpowiedź Steama, do diagnostyki).
+- Wyłączenie: `STEAM_TRACKER_HISTORY=0`.
 
 ## Import CSV
 
@@ -307,6 +330,8 @@ python -m tracker status                            # stan workera
 python -m tracker backup [--keep 14]                # kopia bazy
 python -m tracker rename "genesis terminal" "Sealed Genesis Terminal"   # zmień nazwę (łączy z istniejącym)
 python -m tracker catalog                           # pobierz katalog przedmiotów teraz
+python -m tracker skinport                          # pobierz ceny Skinporta teraz
+python -m tracker backfill "Clutch Case" [--raw]    # historia cen jednego przedmiotu teraz (--all: wszystkie od nowa)
 python -m tracker remove redline --yes              # usuń przedmiot razem z historią
 ```
 
@@ -325,6 +350,9 @@ Zmienne środowiskowe (na serwerze w `/etc/steam-tracker.env`) albo opcje w kome
 | `STEAM_TRACKER_CURRENCY` | `--currency` | `PLN` | waluta nowej bazy (potem stała) |
 | `STEAM_TRACKER_HOST` / `STEAM_TRACKER_PORT` | `web --host` / `web --port` | `127.0.0.1` / `8080` | adres panelu |
 | `STEAM_TRACKER_CATALOG_URL` | `catalog --url` | ByMykel/CSGO-API (GitHub) | skąd pobierać katalog przedmiotów |
+| `STEAM_TRACKER_SKINPORT` | — | `1` | wycena gotówkowa ze Skinporta (`0` = wyłączona) |
+| `STEAM_TRACKER_SKINPORT_HOURS` | — | `3` | co ile godzin odświeżać ceny Skinporta |
+| `STEAM_TRACKER_HISTORY` | — | `1` | pobieranie historii cen ze Steama (`0` = wyłączone) |
 
 Opcje `--db`, `--currency`, `--tz`, `--interval` i `--min-age` wpisuje się przed nazwą komendy, np. `python -m tracker --interval 90 worker`.
 
@@ -338,13 +366,18 @@ Opcje `--db`, `--currency`, `--tz`, `--interval` i `--min-age` wpisuje się prze
 | Pauza po „429” | Steam chwilowo blokuje Twój adres IP. Worker poczeka sam; nie restartuj go w kółko. Jeśli blokady wracają, zwiększ `STEAM_TRACKER_INTERVAL` (np. do 90). |
 | „Address already in use” przy `web` | Port 8080 jest zajęty — uruchom z `--port 8081` (na serwerze zmień `STEAM_TRACKER_PORT`). |
 | Przy zakupie „≈ szacunkowa” | Zakup przeniesiony ze starszej wersji bazy, która nie znała cen zakupu. Popraw cenę: strona przedmiotu → „edytuj”. |
+| Status: „Skinport … brak pakietu brotli” | Na serwerze: `cd ~/steam-tracker && bash deploy/install.sh` (doinstaluje pakiety). |
+| Status: błędy historii cen | Najpierw `python -m tracker backfill "<nazwa>" --raw` — pokaże, co odpowiada Steam. Steam nie dokumentuje tej metody, więc może ją zmienić; wtedy zgłoś to z wynikiem tej komendy. |
 | „baza jest w walucie PLN, a podano …” | Waluta bazy jest stała. Dla innej waluty użyj osobnej bazy: `--db data/eur.db --currency EUR`. |
 
 ## Struktura projektu
 
 ```
 tracker/
-  steam.py      pobieranie ceny jednego przedmiotu ze Steama
+  steam.py      ceny i historia cen jednego przedmiotu ze Steama
+  skinport.py   ceny gotówkowe ze Skinporta
+  history.py    uzupełnianie wykresu historią Steama
+  fx.py         kursy walut NBP
   db.py         baza SQLite (przedmioty, transakcje, ceny, log) + migracje
   portfolio.py  pozycje, średni koszt, zysk/strata, dzienna wartość portfela
   worker.py     harmonogram pobierania: tempo, priorytety, ponowienia, pauzy po 429

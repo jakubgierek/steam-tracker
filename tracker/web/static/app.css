@@ -160,6 +160,11 @@ code { background: var(--card-strong); padding: 0.1em 0.35em; border-radius: 6px
 .alert ul { margin: 0.35rem 0 0; padding-left: 1.2rem; }
 .alert p { margin: 0; }
 .note { background: var(--warn-bg); border-color: rgba(251, 191, 36, 0.25); color: #fef3c7; }
+.info { padding: 0.7rem 0.95rem; border-radius: var(--radius-sm); margin: 0 0 1.25rem; font-size: 0.92rem;
+  background: rgba(96, 165, 250, 0.07); border: 1px solid rgba(96, 165, 250, 0.22); color: #dbeafe; }
+.hero-note { margin-top: 0.85rem; font-size: 0.82rem; color: var(--text-2); }
+.chart-note { margin: 0.35rem 0 0; font-size: 0.8rem; color: var(--text-2); line-height: 1.5; }
+.approx { color: var(--text-3); margin-right: 0.2em; font-weight: 500; }
 .empty { color: var(--text-2); padding: 1.25rem 0; margin: 0; }
 .crumbs { margin: 0 0 0.8rem; font-size: 0.9rem; }
 .crumbs a { color: var(--text-2); text-decoration: none; }

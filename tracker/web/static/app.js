@@ -84,15 +84,19 @@
     var el = document.getElementById("portfolio-chart");
     if (!raw || !raw.length || !el) return;
     var f = formats(opts.symbol);
-    var points = raw.map(function (p) { return { t: dayMs(p.d), v: p.v, i: p.i, r: p.r }; });
+    var points = raw.map(function (p) { return { t: dayMs(p.d), v: p.v, i: p.i, r: p.r, s: p.s }; });
     var visible = points;
+    var withSteam = !!opts.steam;
+
+    var series = [
+      { name: "Wartość", color: "var(--series-1)", gradient: ["var(--series-1)", "var(--series-1-end)"], area: true,
+        endDot: true }
+    ];
+    if (withSteam) series.push({ name: "Wg Steama", label: "Steam", color: "var(--series-2)" });
+    series.push({ name: "Zainwestowano", color: "var(--reference)", dash: true });
 
     var chart = StChart.line(el, {
-      series: [
-        { name: "Wartość", color: "var(--series-1)", gradient: ["var(--series-1)", "var(--series-1-end)"], area: true,
-          endDot: true },
-        { name: "Zainwestowano", color: "var(--reference)", dash: true }
-      ],
+      series: series,
       endLabels: true,
       fmtTick: f.tick,
       fmtValue: f.money,
@@ -108,16 +112,17 @@
     var tbody = document.getElementById("portfolio-table");
     function apply(days) {
       visible = sliceByDays(points, days);
-      chart.update({
-        x: visible.map(function (p) { return p.t; }),
-        ys: [visible.map(function (p) { return p.v; }), visible.map(function (p) { return p.i; })]
-      });
+      var ys = [visible.map(function (p) { return p.v; })];
+      if (withSteam) ys.push(visible.map(function (p) { return p.s; }));
+      ys.push(visible.map(function (p) { return p.i; }));
+      chart.update({ x: visible.map(function (p) { return p.t; }), ys: ys });
       if (tbody) {
         tbody.textContent = "";
         visible.slice().reverse().forEach(function (p) {
           var tr = document.createElement("tr");
           cell(tr, dateLong(p.t));
           cell(tr, f.money(p.v), "num");
+          if (withSteam) cell(tr, f.money(p.s), "num");
           cell(tr, f.money(p.i), "num");
           cell(tr, f.signed(p.v - p.i), "num " + signClass(p.v - p.i));
           tbody.appendChild(tr);
@@ -135,11 +140,18 @@
     var el = document.getElementById("price-chart");
     if (!raw || !raw.prices || !raw.prices.length || !el) return;
     var f = formats(opts.symbol);
-    var points = raw.prices.map(function (p) { return { t: Date.parse(p.t), m: p.m, l: p.l, n: p.n }; });
+    var points = raw.prices.map(function (p) {
+      return { t: dayMs(p.d), m: p.m, l: p.l, n: p.n, h: p.h, c: p.c, e: p.e };
+    });
     var avg = raw.avg;
     var visible = points;
+    var withCash = points.some(function (p) { return p.c != null && !p.e; });
 
-    var series = [
+    var series = withCash ? [
+      { name: "Wycena", label: "Skinport", color: "var(--series-1)", gradient: ["var(--series-1)", "var(--series-1-end)"],
+        area: true, endDot: true },
+      { name: "Mediana Steam", label: "Steam", color: "var(--series-2)" }
+    ] : [
       { name: "Mediana", color: "var(--series-1)", area: true, endDot: true },
       { name: "Najniższa", color: "var(--series-2)" }
     ];
@@ -150,12 +162,16 @@
       endLabels: true,
       fmtTick: f.tick,
       fmtValue: f.money,
-      title: function (t) { return dateLong(t, true); },
+      title: function (t) { return dateLong(t); },
       extra: function (i) {
         var p = visible[i];
         var rows = [];
-        if (avg && p.m != null) rows.push({ name: "Do Twojej ceny", text: f.signed(p.m - avg), cls: signClass(p.m - avg) });
-        if (p.n != null) rows.push({ name: "Sprzedaż (24 h)", text: nf0.format(p.n) });
+        var main = withCash ? p.c : p.m;
+        if (avg && main != null) rows.push({ name: "Do Twojej ceny", text: f.signed(main - avg), cls: signClass(main - avg) });
+        if (withCash && p.e) rows.push({ name: "Wycena", text: "szacunek ze Steama" });
+        if (withCash && p.l != null) rows.push({ name: "Najniższa Steam", text: f.money(p.l) });
+        if (p.n != null) rows.push({ name: p.h ? "Sprzedaż Steam (dzień)" : "Sprzedaż Steam (24 h)", text: nf0.format(p.n) });
+        if (p.h) rows.push({ name: "Źródło", text: "historia Steama" });
         return rows;
       }
     });
@@ -163,14 +179,17 @@
     var tbody = document.getElementById("price-table");
     function apply(days) {
       visible = sliceByDays(points, days);
-      var ys = [visible.map(function (p) { return p.m; }), visible.map(function (p) { return p.l; })];
+      var ys = withCash
+        ? [visible.map(function (p) { return p.c; }), visible.map(function (p) { return p.m; })]
+        : [visible.map(function (p) { return p.m; }), visible.map(function (p) { return p.l; })];
       if (avg) ys.push(visible.map(function () { return avg; }));
       chart.update({ x: visible.map(function (p) { return p.t; }), ys: ys });
       if (tbody) {
         tbody.textContent = "";
         visible.slice().reverse().forEach(function (p) {
           var tr = document.createElement("tr");
-          cell(tr, dateLong(p.t, true));
+          cell(tr, dateLong(p.t) + (p.h ? " · historia" : ""));
+          if (withCash) cell(tr, (p.c == null ? "—" : (p.e ? "≈ " : "") + f.money(p.c)), "num");
           cell(tr, f.money(p.m), "num");
           cell(tr, f.money(p.l), "num");
           cell(tr, p.n == null ? "—" : nf0.format(p.n), "num");
