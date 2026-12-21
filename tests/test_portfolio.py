@@ -238,6 +238,33 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(importer.check_rows(self.conn, rows)), 1)
 
+    def test_export_round_trip(self):
+        a = db.ensure_item(self.conn, "AK-47 | Redline (Field-Tested)")
+        db.add_transaction(self.conn, a, "buy", 2, 5210, "2026-11-03")
+        db.add_transaction(self.conn, a, "sell", 1, 6000, "2026-12-01")
+        db.ensure_item(self.conn, "Kilowatt Case")  # obserwowany
+        tf2 = db.ensure_item(self.conn, "Mann Co. Supply Crate Key", 440)
+        db.add_transaction(self.conn, tf2, "buy", 3, 9, "2026-12-02")
+        text = importer.export_csv(self.conn)
+        self.assertTrue(text.startswith("\ufeffnazwa;ilość;cena;data;typ"))
+        self.assertIn("AK-47 | Redline (Field-Tested);2;52,10;2026-11-03;kupno", text)
+        self.assertIn("listings/440/Mann%20Co.%20Supply%20Crate%20Key;3;0,09", text)
+
+        other = TempDB()
+        conn2 = other.connect()
+        rows, errors = importer.parse_csv(text, today="2026-12-12")
+        self.assertEqual(errors, [])
+        self.assertEqual(importer.check_rows(conn2, rows), [])
+        importer.apply_rows(conn2, rows)
+
+        def snapshot(conn):
+            return sorted((p.item.name, p.item.appid, p.qty, p.cost, p.realized, p.watch_only)
+                          for p in portfolio.positions(conn))
+
+        self.assertEqual(snapshot(conn2), snapshot(self.conn))
+        conn2.close()
+        other.cleanup()
+
     def test_comma_and_tab_delimiters(self):
         rows, errors = importer.parse_csv("A,2,5.50,2026-12-01\n", today="2026-12-12")
         self.assertEqual((errors, rows[0].unit_price), ([], 550))

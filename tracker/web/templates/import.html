@@ -2,7 +2,11 @@
 {% block title %}Import CSV · Steam Tracker{% endblock %}
 {% block content %}
 <section class="card">
-  <h1>Import z pliku CSV</h1>
+  <div class="card-head">
+    <h1>Import z pliku CSV</h1>
+    <a class="btn btn-ghost" href="/export.csv" download>Pobierz eksport CSV</a>
+  </div>
+  <p class="muted small">Eksport ma ten sam format co import: możesz go edytować w Excelu i wczytać z powrotem, np. do nowej, pustej bazy. Ponowne wczytanie do tej samej bazy doda transakcje drugi raz.</p>
 
   {% if result %}
   <p class="flash" role="status">Zaimportowano {{ result.transactions }} transakcji, nowych przedmiotów: {{ result.new_items }}, tylko obserwowanych: {{ result.watch_only }}. Ceny pobierze worker — przy wielu przedmiotach potrwa to dłużej (zobacz <a href="/status">Status</a>).</p>

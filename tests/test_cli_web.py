@@ -166,6 +166,12 @@ class WebTests(unittest.TestCase):
         self.assertIn("Zaimportowano 1 transakcji", r.text)
         self.assertEqual(self.client.get("/api/summary").json()["positions"], 3)
 
+    def test_export_download(self):
+        r = self.client.get("/export.csv")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers["content-disposition"])
+        self.assertIn("AK-47 | Redline (Field-Tested);2;50,00;2026-12-01;kupno", r.content.decode("utf-8-sig"))
+
     def test_status_and_cross_site_post(self):
         self.assertEqual(self.client.get("/status").status_code, 200)
         r = self.client.post(f"/item/{self.item_id}/delete", headers={"Sec-Fetch-Site": "cross-site"})

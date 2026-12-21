@@ -193,6 +193,41 @@ def check_rows(conn: sqlite3.Connection, rows: list[Row]) -> list[str]:
     return errors
 
 
+def _fmt_amount(cents: int) -> str:
+    return f"{cents // 100},{cents % 100:02d}"
+
+
+def export_csv(conn: sqlite3.Connection) -> str:
+    """Wszystkie transakcje (i obserwowane przedmioty) w tym samym formacie, który przyjmuje import.
+
+    Plik z eksportu można wczytać z powrotem (np. do nowej bazy) bez zmian.
+    """
+    from urllib.parse import quote
+
+    out = io.StringIO()
+    writer = csv.writer(out, delimiter=";", lineterminator="\r\n")
+    writer.writerow(["nazwa", "ilość", "cena", "data", "typ"])
+    items = {i.id: i for i in db.list_items(conn)}
+
+    def name_of(item) -> str:
+        if item.appid == 730:
+            return item.name
+        return f"https://steamcommunity.com/market/listings/{item.appid}/{quote(item.name, safe='')}"
+
+    with_tx = set()
+    for t in db.list_transactions(conn):
+        item = items.get(t.item_id)
+        if item is None:
+            continue
+        with_tx.add(item.id)
+        writer.writerow([name_of(item), t.quantity, _fmt_amount(t.unit_price), t.date,
+                         "kupno" if t.kind == "buy" else "sprzedaż"])
+    for item in sorted(items.values(), key=lambda i: i.name.lower()):
+        if item.id not in with_tx:
+            writer.writerow([name_of(item), "", "", "", ""])
+    return "\ufeff" + out.getvalue()  # BOM, żeby Excel poprawnie pokazał polskie znaki i ™/★
+
+
 @dataclass
 class ImportResult:
     new_items: int

@@ -89,7 +89,8 @@
 
     var chart = StChart.line(el, {
       series: [
-        { name: "Wartość", color: "var(--series-1)", area: true },
+        { name: "Wartość", color: "var(--series-1)", gradient: ["var(--series-1)", "var(--series-1-end)"], area: true,
+          endDot: true },
         { name: "Zainwestowano", color: "var(--reference)", dash: true }
       ],
       endLabels: true,
@@ -139,7 +140,7 @@
     var visible = points;
 
     var series = [
-      { name: "Mediana", color: "var(--series-1)" },
+      { name: "Mediana", color: "var(--series-1)", area: true, endDot: true },
       { name: "Najniższa", color: "var(--series-2)" }
     ];
     if (avg) series.push({ name: "Śr. zakup", color: "var(--reference)", dash: true });

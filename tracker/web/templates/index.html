@@ -1,31 +1,36 @@
 {% extends "base.html" %}
 {% block content %}
 {% set s = summary %}
-<section class="tiles" aria-label="Podsumowanie">
-  <div class="tile tile-hero">
-    <div class="tile-label">Wartość portfela</div>
-    <div class="tile-value">{{ s.value | zl }}</div>
-    <div class="tile-sub">{{ s.positions }} pozycji · {{ s.units }} szt.</div>
+<section class="hero" aria-label="Podsumowanie">
+  <div class="hero-main">
+    <div class="eyebrow">Wartość portfela</div>
+    <div class="hero-value">{{ s.value | zl }}</div>
+    <div class="hero-meta">
+      <span class="chip-pl {{ s.unrealized | sign }}">{% if s.unrealized > 0 %}▲{% elif s.unrealized < 0 %}▼{% endif %} {{ s.unrealized | zl_signed }} · {{ s.unrealized_pct | pct }}</span>
+      <span>zysk/strata od zakupu</span>
+    </div>
   </div>
-  <div class="tile">
-    <div class="tile-label">Zainwestowano</div>
-    <div class="tile-value">{{ s.invested | zl }}</div>
-    <div class="tile-sub">koszt posiadanych przedmiotów</div>
-  </div>
-  <div class="tile">
-    <div class="tile-label">Zysk / strata</div>
-    <div class="tile-value {{ s.unrealized | sign }}">{{ s.unrealized | zl_signed }}</div>
-    <div class="tile-sub {{ s.unrealized | sign }}">{{ s.unrealized_pct | pct }}</div>
-  </div>
-  <div class="tile">
-    <div class="tile-label">Od wczoraj</div>
-    <div class="tile-value {{ change | sign }}">{{ change | zl_signed }}</div>
-    <div class="tile-sub">zmiana zysku/straty</div>
-  </div>
-  <div class="tile">
-    <div class="tile-label">Zrealizowany</div>
-    <div class="tile-value {{ s.realized | sign }}">{{ s.realized | zl_signed }}</div>
-    <div class="tile-sub">ze sprzedaży</div>
+  <div class="hero-stats">
+    <div class="stat">
+      <div class="stat-label">Zainwestowano</div>
+      <div class="stat-value">{{ s.invested | zl }}</div>
+      <div class="stat-sub">koszt posiadanych</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Od wczoraj</div>
+      <div class="stat-value {{ change | sign }}">{{ change | zl_signed }}</div>
+      <div class="stat-sub">zmiana zysku/straty</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Zrealizowany</div>
+      <div class="stat-value {{ s.realized | sign }}">{{ s.realized | zl_signed }}</div>
+      <div class="stat-sub">ze sprzedaży</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Pozycje</div>
+      <div class="stat-value">{{ s.positions }}</div>
+      <div class="stat-sub">{{ s.units }} szt.</div>
+    </div>
   </div>
 </section>
 
@@ -82,7 +87,7 @@
           <th data-sort="num" class="num m-hide" scope="col">Śr. zakup</th>
           <th data-sort="num" class="num m-hide" scope="col">Cena</th>
           <th data-sort="num" class="num" scope="col" aria-sort="descending">Wartość</th>
-          <th data-sort="num" class="num" scope="col">Zysk/strata</th>
+          <th data-sort="num" class="num m-hide" scope="col">Zysk/strata</th>
           <th data-sort="num" class="num m-hide" scope="col">%</th>
           <th data-sort="num" class="num m-hide" scope="col">Cena z</th>
         </tr>
@@ -95,7 +100,7 @@
             <span class="name-cell">
             {% if e and e.image %}<img class="thumb" src="{{ e.image | thumb(64) }}" alt="" width="32" height="24" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<span class="thumb thumb-empty" aria-hidden="true"></span>{% endif %}
             <span>
-            <a href="/item/{{ p.item.id }}">{{ p.item.name }}</a>
+            <a href="/item/{{ p.item.id }}">{{ p.item.name }}</a>{% if p.tx_count and p.qty %}<span class="m-only muted small">{{ p.qty }} szt.</span>{% endif %}
             {% if p.watch_only %}<span class="badge">obserwowany</span>{% endif %}
             {% if p.closed %}<span class="badge">sprzedany</span>{% endif %}
             {% if p.estimated %}<span class="badge badge-warn" title="Cena zakupu szacunkowa — popraw">≈ cena zakupu</span>{% endif %}
@@ -109,8 +114,8 @@
           <td class="num m-hide" data-v="{{ p.qty }}">{{ p.qty if p.tx_count else '—' }}</td>
           <td class="num m-hide" data-v="{{ p.avg_cost or 0 }}">{{ p.avg_cost | zl }}</td>
           <td class="num m-hide" data-v="{{ p.price or 0 }}">{{ p.price | zl }}{% if p.price_source == 'lowest' %}<sup title="brak mediany — najniższa oferta">*</sup>{% endif %}</td>
-          <td class="num strong" data-v="{{ p.value or 0 }}">{{ p.value | zl }}{% if p.qty %}<span class="m-only muted small">{{ p.qty }} szt.</span>{% endif %}</td>
-          <td class="num {{ p.unrealized | sign }}" data-v="{{ p.unrealized or 0 }}">{{ p.unrealized | zl_signed }}<span class="m-only small">{{ p.unrealized_pct | pct }}</span></td>
+          <td class="num strong" data-v="{{ p.value or 0 }}">{{ p.value | zl }}{% if p.unrealized is not none %}<span class="m-only small {{ p.unrealized | sign }}">{{ p.unrealized | zl_signed }} · {{ p.unrealized_pct | pct }}</span>{% endif %}</td>
+          <td class="num m-hide {{ p.unrealized | sign }}" data-v="{{ p.unrealized or 0 }}">{{ p.unrealized | zl_signed }}</td>
           <td class="num m-hide {{ p.unrealized_pct | sign }}" data-v="{{ p.unrealized_pct or 0 }}">{{ p.unrealized_pct | pct }}</td>
           <td class="num muted m-hide" data-v="{{ p.item.fetched_at or '' }}" title="{{ p.item.fetched_at | dt }}">{{ p.item.fetched_at | ago if p.item.fetched_at else 'jeszcze nie' }}</td>
         </tr>

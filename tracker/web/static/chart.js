@@ -7,6 +7,7 @@
   var HOUR = 36e5;
   var DAY = 864e5;
   var MONTHS = ["sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru"];
+  var chartCounter = 0;
 
   function svg(tag, attrs, parent) {
     var n = document.createElementNS(NS, tag);
@@ -112,6 +113,7 @@
    */
   function line(root, cfg) {
     var data = { x: [], ys: [] };
+    var uid = "stc" + (++chartCounter);
     var tooltip = html("div", "tooltip", null);
     tooltip.setAttribute("aria-hidden", "true");
     var state = null;
@@ -132,7 +134,7 @@
       var labelW = Math.max.apply(null, labels.map(function (s) { return s.length; })) * 6.4;
 
       var wide = cfg.endLabels && W >= 640;
-      var m = { t: 12, r: wide ? 112 : 12, b: 28, l: Math.ceil(labelW) + 14 };
+      var m = { t: 12, r: wide ? 122 : 14, b: 28, l: Math.ceil(labelW) + 14 };
       var iw = Math.max(W - m.l - m.r, 10);
       var ih = Math.max(H - m.t - m.b, 10);
 
@@ -143,6 +145,29 @@
 
       var root_svg = svg("svg", { viewBox: "0 0 " + W + " " + H, tabindex: "0", focusable: "true" });
       root.insertBefore(root_svg, tooltip);
+      var defs = svg("defs", {}, root_svg);
+
+      function stop(grad, offset, color, opacity) {
+        var st = svg("stop", { offset: offset }, grad);
+        st.style.stopColor = color;
+        if (opacity != null) st.style.stopOpacity = opacity;
+      }
+      // gradienty: linia (poziomo, przez szerokość wykresu) i wypełnienie pod nią (pionowo, zanika ku dołowi)
+      cfg.series.forEach(function (s, si) {
+        if (s.gradient) {
+          var g = svg("linearGradient", { id: uid + "-s" + si, gradientUnits: "userSpaceOnUse",
+            x1: m.l, x2: m.l + iw, y1: 0, y2: 0 }, defs);
+          s.gradient.forEach(function (c, k) { stop(g, k / Math.max(s.gradient.length - 1, 1), c); });
+        }
+        if (s.area) {
+          var a = svg("linearGradient", { id: uid + "-a" + si, gradientUnits: "userSpaceOnUse",
+            x1: 0, x2: 0, y1: m.t, y2: m.t + ih }, defs);
+          var c0 = s.gradient ? s.gradient[0] : s.color;
+          stop(a, 0, c0, 0.30);
+          stop(a, 0.65, c0, 0.06);
+          stop(a, 1, c0, 0);
+        }
+      });
 
       var grid = svg("g", { "class": "grid" }, root_svg);
       var axis = svg("g", { "class": "axis" }, root_svg);
@@ -187,14 +212,21 @@
         if (open && s.area) area += "L" + lastX.toFixed(1) + "," + (m.t + ih) + "L" + firstX.toFixed(1) + "," + (m.t + ih) + "Z";
         if (s.area && area) {
           var a = svg("path", { "class": "area", d: area }, seriesG);
-          a.style.fill = s.color;
+          a.style.fill = "url(#" + uid + "-a" + si + ")";
         }
         var p = svg("path", { "class": "line", d: d }, seriesG);
-        p.style.stroke = s.color;
+        p.style.stroke = s.gradient ? "url(#" + uid + "-s" + si + ")" : s.color;
         if (s.dash) p.setAttribute("stroke-dasharray", "5 4");
         if (n === 1 && lastV != null) {
           var c = svg("circle", { "class": "single-dot", cx: sx(data.x[0]), cy: sy(lastV), r: 4 }, seriesG);
           c.style.fill = s.color;
+        }
+        if (lastV != null && s.endDot && n > 1) {
+          var endColor = s.gradient ? s.gradient[s.gradient.length - 1] : s.color;
+          var halo = svg("circle", { "class": "end-halo", cx: lastX, cy: sy(lastV), r: 9 }, seriesG);
+          halo.style.fill = endColor;
+          var dot = svg("circle", { "class": "end-dot", cx: lastX, cy: sy(lastV), r: 4.5 }, seriesG);
+          dot.style.fill = endColor;
         }
         if (lastV != null) ends.push({ y: sy(lastV), text: s.label || s.name, muted: !!s.dash });
       });
@@ -205,7 +237,7 @@
           if (ends[k].y - ends[k - 1].y < 14) ends[k].y = ends[k - 1].y + 14;
         }
         ends.forEach(function (e) {
-          var t = svg("text", { "class": "end-label" + (e.muted ? " muted" : ""), x: m.l + iw + 8, y: e.y + 4 }, root_svg);
+          var t = svg("text", { "class": "end-label" + (e.muted ? " muted" : ""), x: m.l + iw + 15, y: e.y + 4 }, root_svg);
           t.textContent = e.text;
         });
       }

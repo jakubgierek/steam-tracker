@@ -271,6 +271,16 @@ def cmd_import(args, conn, currency: str, tz: str) -> int:
     return EXIT_OK
 
 
+def cmd_export(args, conn, *_):
+    text = importer.export_csv(conn)
+    if args.file:
+        Path(args.file).write_text(text, encoding="utf-8")
+        print(f"Zapisano: {args.file}")
+    else:
+        sys.stdout.write(text.lstrip("\ufeff"))
+    return EXIT_OK
+
+
 def _worker_config(args, tz: str) -> WorkerConfig:
     return WorkerConfig(interval=args.interval, min_age_hours=args.min_age, tz=tz,
                         catalog_url=env("CATALOG_URL", catalog.DEFAULT_URL))
@@ -421,6 +431,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file")
     p.add_argument("--force", action="store_true", help="dodaj także nazwy spoza katalogu")
 
+    p = sub.add_parser("export", help="eksport transakcji do CSV (format importu)")
+    p.add_argument("file", nargs="?", help="plik wynikowy (bez nazwy: wypisz na ekran)")
+
     p = sub.add_parser("update", help="jednorazowo pobierz ceny, które czekają")
     p.add_argument("--force", action="store_true", help="pobierz wszystkie od nowa")
     p.add_argument("--max-age", type=int, default=60, help="pomiń ceny młodsze niż tyle minut (domyślnie 60)")
@@ -443,7 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {
     "buy": cmd_buy_sell, "add": cmd_buy_sell, "sell": cmd_buy_sell, "watch": cmd_watch, "remove": cmd_remove,
-    "tx": cmd_tx, "history": cmd_history, "rename": cmd_rename, "catalog": cmd_catalog, "import": cmd_import, "update": cmd_update, "worker": cmd_worker,
+    "tx": cmd_tx, "history": cmd_history, "rename": cmd_rename, "catalog": cmd_catalog, "export": cmd_export, "import": cmd_import, "update": cmd_update, "worker": cmd_worker,
     "web": cmd_web, "status": cmd_status, "backup": cmd_backup,
 }
 

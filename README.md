@@ -11,7 +11,7 @@ Prywatny tracker inwestycji w przedmioty ze **Steam Community Market**. Zapisuje
 - **Każdy zakup zapisuje się osobno**, więc dokupienie tego samego przedmiotu po innej cenie liczy się poprawnie (średnia cena zakupu). Sprzedaż daje zysk zrealizowany.
 - **Podpowiadanie nazw** z katalogu wszystkich przedmiotów CS2 (ponad 46 tys., z obrazkami): wpisujesz „redline ft” albo „karambit doppler fn” i wybierasz z listy. Nazwy wpisane z inną wielkością liter poprawiają się same, a literówki są wyłapywane z podpowiedzią poprawnej nazwy.
 - **Strona przedmiotu** z wykresem ceny, listą transakcji (edycja, usuwanie), zmianą nazwy i przyciskiem „Pobierz cenę teraz”.
-- **Import CSV**: setki zakupów naraz, np. z Excela.
+- **Import i eksport CSV** w tym samym formacie: setki zakupów naraz z Excela, a eksport wczytasz z powrotem (np. do nowej bazy).
 - **Komendy terminala** do wszystkiego, co jest w panelu.
 
 ## Wymagania
@@ -285,6 +285,8 @@ Kilowatt Case
 
 Najpierw widzisz podgląd. Przy jakimkolwiek błędzie nic nie jest zapisywane, a panel pokazuje numery wierszy do poprawienia.
 
+**Eksport:** na stronie Import przycisk „Pobierz eksport CSV” (albo `python -m tracker export plik.csv`) zapisuje wszystkie transakcje i obserwowane przedmioty w tym samym formacie. Taki plik można edytować i wczytać z powrotem, np. do nowej, pustej bazy. Wczytanie go ponownie do tej samej bazy doda transakcje drugi raz.
+
 ## Komendy terminala
 
 Na serwerze zamiast `python` używaj `.venv/bin/python` (albo najpierw `source .venv/bin/activate`).
@@ -297,6 +299,7 @@ python -m tracker show                              # pozycje z zyskiem/stratą 
 python -m tracker tx [redline]                      # lista transakcji
 python -m tracker history redline                   # historia cen
 python -m tracker import zakupy.csv                 # import CSV
+python -m tracker export zakupy.csv                 # eksport CSV (format importu)
 python -m tracker update [--force]                  # jednorazowe pobranie cen
 python -m tracker worker                            # pobieranie bez przerwy
 python -m tracker web [--port 8080]                 # panel www

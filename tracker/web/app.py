@@ -13,7 +13,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Form, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -424,6 +424,17 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             conn.close()
         return {"catalog": loaded, "items": [{"name": e.name, "kind": e.kind, "image": thumb(e.image)}
                                              for e in found]}
+
+    @app.get("/export.csv")
+    def export():
+        conn = connect()
+        try:
+            text = importer.export_csv(conn)
+        finally:
+            conn.close()
+        filename = f"steam-tracker-{db.today(tz)}.csv"
+        return Response(text.encode("utf-8"), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
     @app.get("/api/series")
     def api_series():
