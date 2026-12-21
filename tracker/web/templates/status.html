@@ -54,16 +54,36 @@ Przedmiot jest odpytywany najczęściej co {{ w.min_age_hours | num(0) }} h; dro
   {% if ci.error %}<p class="alert">Ostatnia próba pobrania nie udała się: {{ ci.error }}</p>{% endif %}
 </section>
 
-<section class="card">
-  <div class="card-head">
-    <h2>Ceny gotówkowe (Skinport)</h2>
-    <form method="post" action="/skinport/refresh"><button class="btn btn-ghost" type="submit">Pobierz teraz</button></form>
-  </div>
-  <p class="muted">
-    {% if sk.updated_at %}Ostatnio {{ sk.updated_at | ago }}: cena dla {{ sk.priced }} przedmiotów{% if sk.missing %}, {{ sk.missing }} bez sprzedaży na Skinporcie (wycena: Steam × typowy stosunek){% endif %}. Worker odświeża co {{ config.skinport_hours | num(0) }} h — to inny serwer niż Steam, nie zabiera limitu Steama.
-    {% else %}Jeszcze nie pobrano — worker zrobi to w ciągu minuty od startu.{% endif %}
+{% set r = rinfo %}
+<section class="card" id="wycena">
+  <h2>Wycena gotówkowa</h2>
+  <p>Każdy zakup ma rynek. <strong>Steam</strong>: wycena po cenie Steama. <strong>CSFloat</strong>: cena Steama × (Twoja cena / cena Steama z dnia zakupu) — osobno dla każdego zakupu, bo ceny Steama są w środkach portfela, których nie da się wypłacić.</p>
+  <p class="muted small">
+    Zakupy: {{ r.csfloat_total }} z CSFloata, {{ r.steam_total }} ze Steama.
+    {% if r.csfloat_total %}Cenę Steama z dnia zakupu ma {{ r.csfloat_n }} z {{ r.csfloat_total }} zakupów z CSFloata{% if r.median %} — płacisz tam typowo <strong>{{ r.median | num(2) }}</strong> ceny Steama (mediana){% endif %}.
+    Pozostałe dostają mnożnik zastępczy: {% if r.fallback %}<strong>{{ r.fallback | num(2) }}</strong> ({{ ratio_label(r.fallback_kind) }}){% else %}brak — do czasu pobrania historii liczone po cenie Steama{% endif %}.{% endif %}
   </p>
-  {% if sk.error %}<p class="alert">Ostatnia próba nie udała się: {{ sk.error }}</p>{% endif %}
+  <form method="post" action="/valuation/market" class="ratio-form">
+    <fieldset class="seg">
+      <legend class="sr-only">Domyślny rynek zakupów</legend>
+      <label><input type="radio" name="market" value="csfloat" {% if r.default_market == 'csfloat' %}checked{% endif %}> CSFloat</label>
+      <label><input type="radio" name="market" value="steam" {% if r.default_market == 'steam' %}checked{% endif %}> Steam</label>
+    </fieldset>
+    <button class="btn btn-ghost" type="submit">Ustaw jako domyślny rynek</button>
+  </form>
+  <p class="muted small">Domyślny rynek dotyczy zakupów bez zaznaczonego rynku (np. z importu). Pojedynczy zakup zmienisz na stronie przedmiotu: „edytuj” → „Kupione na CSFloacie”.</p>
+  {% if ratio_error %}<p class="alert">Mnożnik musi być liczbą od 0,1 do 2, np. 0,75.</p>{% endif %}
+  <form method="post" action="/valuation/ratio" class="ratio-form">
+    <label>Mnożnik zastępczy<input name="ratio" inputmode="decimal" placeholder="{{ (r.median or 0.75) | num(2) }}" value="{{ r.manual | num(2) if r.manual else '' }}" autocomplete="off"></label>
+    <button class="btn btn-ghost" type="submit">Zapisz</button>
+    {% if r.manual %}<button class="btn btn-ghost" type="submit" name="ratio" value="">Licz z zakupów</button>{% endif %}
+  </form>
+  <p class="muted small">
+    {% if not config.skinport %}Ceny ze Skinporta: wyłączone (STEAM_TRACKER_SKINPORT=0).
+    {% elif sk.error %}Ceny ze Skinporta: {{ sk.error }}{% if sk.updated_at %} · ostatnie udane {{ sk.updated_at | ago }}{% endif %}.
+    {% elif sk.updated_at %}Ceny ze Skinporta: {{ sk.updated_at | ago }}, dla {{ sk.priced }} przedmiotów{% if sk.missing %} ({{ sk.missing }} bez sprzedaży){% endif %} — mają pierwszeństwo przed szacunkiem.
+    {% else %}Ceny ze Skinporta: jeszcze nie pobrano.{% endif %}
+  </p>
 </section>
 
 <section class="card">
@@ -72,7 +92,7 @@ Przedmiot jest odpytywany najczęściej co {{ w.min_age_hours | num(0) }} h; dro
     {% if hist.error %}<form method="post" action="/history/retry"><button class="btn btn-ghost" type="submit">Ponów błędy teraz</button></form>{% endif %}
   </div>
   <p class="muted">
-    Pobrana dla {{ hist.ok }} z {{ hist.total }} przedmiotów{% if hist.waiting %} · w kolejce: {{ hist.waiting }} (jeden przedmiot na zapytanie, gdy żadna cena nie czeka){% endif %}{% if hist.none %} · bez historii na Steamie: {{ hist.none }}{% endif %}{% if hist.error %} · z błędem: {{ hist.error }}{% endif %}.
+    Pobrana dla {{ hist.ok }} z {{ hist.total }} przedmiotów{% if hist.waiting %} · w kolejce: {{ hist.waiting }} (jeden przedmiot na zapytanie, przed zwykłym odświeżeniem cen; ok. {{ hist.waiting }} min){% endif %}{% if hist.none %} · bez historii na Steamie: {{ hist.none }}{% endif %}{% if hist.error %} · z błędem: {{ hist.error }}{% endif %}.
     {% if hist.currency and hist.currency != currency %}Steam podaje historię w {{ hist.currency }} — przeliczam ją kursem NBP z każdego dnia.{% endif %}
     Historia uzupełnia dni sprzed uruchomienia workera, od pierwszego zakupu (minimum rok wstecz).
   </p>

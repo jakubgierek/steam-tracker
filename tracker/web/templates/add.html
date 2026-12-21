@@ -32,6 +32,9 @@
       <label>Data zakupu<input name="date" type="date" value="{{ form.date or today }}" max="{{ today }}"></label>
       <label>Notatka<input name="note" value="{{ form.note or '' }}" maxlength="200" autocomplete="off"></label>
     </div>
+    {% set csf = (form.csfloat if form.posted else (form.csfloat if form.csfloat is defined else default_market == 'csfloat')) %}
+    <label class="check"><input type="checkbox" name="csfloat" value="1" {% if csf %}checked{% endif %}> Kupione na CSFloacie (nie na Steamie)</label>
+    <p class="muted small">Zakup z CSFloata jest wyceniany ceną Steama × (Twoja cena / cena Steama z dnia zakupu). Domyślny rynek ustawisz na stronie <a href="/status#wycena">Status</a>.</p>
     <label class="check"><input type="checkbox" name="watch" value="1" {% if form.watch %}checked{% endif %}> Tylko obserwuj cenę (bez zakupu)</label>
     <p class="muted small">Ten sam przedmiot kupiony kilka razy? Dodaj go znowu — każdy zakup zapisuje się osobno, a średnia cena liczy się sama. Cenę z rynku pobierze worker w ciągu kilku minut.</p>
     <button class="btn" type="submit">Dodaj</button>

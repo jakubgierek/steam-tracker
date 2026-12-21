@@ -21,6 +21,7 @@
       <label>Data<input name="date" type="date" value="{{ form.date }}" max="{{ today }}"></label>
       <label>Notatka<input name="note" value="{{ form.note }}" maxlength="200" autocomplete="off"></label>
     </div>
+    <label class="check"><input type="checkbox" name="csfloat" value="1" {% if form.csfloat %}checked{% endif %}> Kupione na CSFloacie (nie na Steamie)</label>
     <div class="form-actions">
       <button class="btn" type="submit">Zapisz</button>
       <a class="btn btn-ghost" href="/item/{{ item.id }}">Anuluj</a>

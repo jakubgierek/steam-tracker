@@ -102,12 +102,11 @@ class ValuationTests(unittest.TestCase):
         by = {p.item.id: p for p in portfolio.positions(self.conn)}
         self.assertEqual((by[a].price, by[a].price_source), (750, "skinport"))
         self.assertEqual(by[a].steam_price, 1000)
-        self.assertAlmostEqual(by[c].ratio, 0.775)  # mediana z 0,75 i 0,80
-        self.assertEqual((by[c].price, by[c].price_source), (78, "estimate"))
+        self.assertEqual((by[c].price, by[c].price_source), (100, "median"))  # zakup ze Steama: cena Steama
         s = portfolio.summarize(list(by.values()))
-        self.assertEqual(s.value, 2 * 750 + 1600 + 4 * 78)
+        self.assertEqual(s.value, 2 * 750 + 1600 + 4 * 100)
         self.assertEqual(s.steam_value, 2 * 1000 + 2000 + 4 * 100)
-        self.assertEqual((s.cash_priced, s.cash_estimated), (2, 1))
+        self.assertEqual((s.cash_priced, s.cash_estimated), (2, 0))
         self.assertEqual(s.invested, 1400 + 1500 + 200)
 
     def test_without_skinport_it_is_steam(self):
@@ -168,6 +167,147 @@ class ValuationTests(unittest.TestCase):
         self.assertFalse(w2.maybe_refresh_skinport(session))
 
 
+class MarketTests(unittest.TestCase):
+    """Rynek zakupu: Steam = cena Steama, CSFloat = cena Steama × (cena zakupu / cena Steama z dnia zakupu)."""
+
+    def setUp(self):
+        self.tmp = TempDB()
+        self.conn = self.tmp.connect()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def steam(self, item_id, day, price, source="history"):
+        with self.conn:
+            self.conn.execute("INSERT INTO prices (item_id, fetched_at, day, currency, median, source) "
+                              "VALUES (?, ?, ?, 'PLN', ?, ?)", (item_id, f"{day}T12:00:00+00:00", day, price, source))
+
+    def item(self, name, now=None):
+        item_id = db.ensure_item(self.conn, name)
+        if now is not None:
+            db.save_price(self.conn, item_id, "PLN", now + 5, now, 10, when=datetime(2026, 12, 20, 10, tzinfo=UTC))
+            self.conn.commit()
+        return item_id
+
+    def test_high_heat_example(self):
+        hh = self.item("Sticker | High Heat", now=227)
+        self.steam(hh, "2025-03-10", 252)
+        db.add_transaction(self.conn, hh, "buy", 100, 177, "2025-03-10", market="csfloat")
+        p = portfolio.position(self.conn, hh)
+        self.assertAlmostEqual(p.ratio, 177 / 252)
+        self.assertEqual((p.price, p.price_source, p.steam_price), (159, "estimate", 227))
+        self.assertEqual(p.value, 100 * 159)
+        lot = portfolio.lots(self.conn, hh)[0][0]
+        self.assertEqual((lot.market, lot.steam_then), ("csfloat", 252))
+
+    def test_steam_purchase_keeps_steam_price(self):
+        a = self.item("A", now=200)
+        self.steam(a, "2025-03-10", 100)
+        db.add_transaction(self.conn, a, "buy", 1, 75, "2025-03-10")  # domyślny rynek: Steam
+        p = portfolio.position(self.conn, a)
+        self.assertEqual((p.price, p.price_source, p.ratio), (200, "median", None))
+
+    def test_default_market_and_explicit_override(self):
+        a = self.item("A", now=200)
+        self.steam(a, "2025-03-10", 100)
+        db.add_transaction(self.conn, a, "buy", 2, 50, "2025-03-10")  # bez rynku
+        db.add_transaction(self.conn, a, "buy", 2, 100, "2025-03-10", market="steam")
+        db.set_default_market(self.conn, "csfloat")
+        p = portfolio.position(self.conn, a)
+        self.assertAlmostEqual(p.ratio, 0.75)  # (2 × 0,5 + 2 × 1) / 4
+        self.assertEqual(p.price, 150)
+
+    def test_fallback_for_lot_without_steam_price(self):
+        db.set_default_market(self.conn, "csfloat")
+        for n, paid in (("A", 70), ("B", 80)):
+            i = self.item(n, now=100)
+            self.steam(i, "2025-03-10", 100)
+            db.add_transaction(self.conn, i, "buy", 1, paid, "2025-03-10")
+        c = self.item("C", now=1000)
+        db.add_transaction(self.conn, c, "buy", 1, 500, "2025-03-10")  # brak ceny Steama z tamtego dnia
+        lots, info = portfolio.lots(self.conn)
+        self.assertAlmostEqual(info.median, 0.75)
+        self.assertEqual((info.csfloat_n, info.csfloat_total, info.fallback_kind), (2, 3, "purchases"))
+        self.assertEqual(portfolio.position(self.conn, c).price, 750)
+        db.set_meta(self.conn, {portfolio.MANUAL_RATIO_KEY: 0.6})
+        self.assertEqual(portfolio.position(self.conn, c).price, 600)
+        self.assertEqual(portfolio.position(self.conn, self.conn.execute(
+            "SELECT id FROM items WHERE market_hash_name = 'A'").fetchone()[0]).price, 70)  # własny mnożnik zostaje
+
+    def test_never_above_steam(self):
+        a = self.item("A", now=100)
+        self.steam(a, "2025-03-10", 100)
+        db.add_transaction(self.conn, a, "buy", 1, 130, "2025-03-10", market="csfloat")
+        p = portfolio.position(self.conn, a)
+        self.assertEqual((p.price, p.ratio), (100, None))
+
+    def test_series_uses_lots_bought_so_far(self):
+        a = self.item("A")
+        for day in ("2025-03-01", "2025-03-02", "2025-03-03", "2025-03-04"):
+            self.steam(a, day, 100)
+        db.add_transaction(self.conn, a, "buy", 1, 100, "2025-03-01", market="steam")
+        db.add_transaction(self.conn, a, "buy", 1, 50, "2025-03-03", market="csfloat")
+        series = {x.day: x for x in portfolio.daily_series(self.conn, today="2025-03-04")}
+        self.assertEqual(series["2025-03-02"].value, 100)  # tylko zakup ze Steama
+        self.assertEqual(series["2025-03-03"].value, 2 * 75)  # mnożnik (1 + 0,5) / 2
+        self.assertEqual(series["2025-03-03"].steam, 200)
+        self.assertEqual(series["2025-03-03"].invested, 150)
+
+    def test_panel_forms_and_csv(self):
+        a = self.item("Clutch Case", now=200)
+        self.steam(a, "2025-03-10", 100)
+        self.conn.close()
+        client = TestClient(create_app(self.tmp.path, WorkerConfig()))
+        client.post(f"/item/{a}/tx", data={"kind": "buy", "quantity": "2", "price": "0,80", "date": "2025-03-10",
+                                            "csfloat": "1"})
+        client.post(f"/item/{a}/tx", data={"kind": "buy", "quantity": "2", "price": "1,00", "date": "2025-03-10"})
+        r = client.get(f"/item/{a}")
+        self.assertIn("CSFloat 0,80", r.text)
+        self.assertIn(">Steam<", r.text)
+        conn = self.tmp.connect()
+        self.assertEqual([t.market for t in db.list_transactions(conn)], ["csfloat", "steam"])
+        tx = db.list_transactions(conn)[1].id
+        conn.close()
+        client.post(f"/tx/{tx}/edit", data={"kind": "buy", "quantity": "2", "price": "1,00", "date": "2025-03-10",
+                                            "note": "", "csfloat": "1"})
+        r = client.post("/valuation/market", data={"market": "csfloat"}, follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        r = client.get("/status")
+        self.assertIn("2 z CSFloata, 0 ze Steama", r.text)
+        text = client.get("/export.csv").text
+        self.assertIn("nazwa;ilość;cena;data;typ;rynek", text)
+        self.assertIn("Clutch Case;2;0,80;2025-03-10;kupno;csfloat", text)
+        r = client.post("/import", data={"text": "Clutch Case;1;0,90;2025-03-10;;steam\nClutch Case;1;0,70;2025-03-10;;xyz"})
+        self.assertIn("nieznany rynek", r.text)
+        r = client.get("/add")
+        self.assertIn('name="csfloat" value="1" checked', r.text)  # domyślny rynek: CSFloat
+        self.conn = self.tmp.connect()
+
+    def test_routes_for_fallback_ratio(self):
+        self.conn.close()
+        client = TestClient(create_app(self.tmp.path, WorkerConfig()))
+        r = client.post("/valuation/ratio", data={"ratio": "5"}, follow_redirects=False)
+        self.assertIn("err=ratio", r.headers["location"])
+        client.post("/valuation/ratio", data={"ratio": "0,8"})
+        self.assertIn("Licz z zakupów", client.get("/status").text)
+        client.post("/valuation/ratio", data={"ratio": ""})
+        self.assertNotIn("Licz z zakupów", client.get("/status").text)
+        self.conn = self.tmp.connect()
+
+    def test_blocked_skinport_retries_once_a_day(self):
+        self.item("A", now=200)
+        blocked = FakeSession(lambda *a: FakeResponse(403, None, "<html>Cloudflare</html>"))
+        with self.assertRaises(skinport.SkinportError) as ctx:
+            skinport.refresh(self.conn, "PLN", blocked)
+        self.assertTrue(ctx.exception.blocked)
+        self.assertTrue(skinport.info(self.conn)["blocked"])
+        db.set_meta(self.conn, {"skinport_last_attempt": db.iso(db.now_utc() - timedelta(hours=2))})
+        self.assertFalse(skinport.needs_refresh(self.conn, 3, 30))
+        db.set_meta(self.conn, {"skinport_last_attempt": db.iso(db.now_utc() - timedelta(hours=25))})
+        self.assertTrue(skinport.needs_refresh(self.conn, 3, 30))
+
+
 class WebTests(unittest.TestCase):
     def setUp(self):
         self.tmp = TempDB()
@@ -209,7 +349,7 @@ class WebTests(unittest.TestCase):
         self.assertIn("Skinport, mediana 7d", r.text)
         self.assertIn("historii sprzedaży Steama", r.text)
         r = self.client.get("/status")
-        self.assertIn("Ceny gotówkowe (Skinport)", r.text)
+        self.assertIn("Wycena gotówkowa", r.text)
         self.assertIn("Historia cen ze Steama", r.text)
         r = self.client.post("/skinport/refresh", follow_redirects=False)
         self.assertEqual(r.status_code, 303)

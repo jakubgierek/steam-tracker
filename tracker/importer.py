@@ -2,16 +2,17 @@
 
 Kolumny (średnik, przecinek albo tabulator; nagłówek opcjonalny):
 
-    nazwa;ilość;cena;data;typ
+    nazwa;ilość;cena;data;typ;rynek
     AK-47 | Redline (Field-Tested);2;52,10;2026-11-03
-    https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026
+    https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026;;csfloat
     Dreams & Nightmares Case;10;7,50;2026-12-01;sprzedaż
     Kilowatt Case
 
   * nazwa — dokładna nazwa z rynku Steam albo link do przedmiotu na rynku,
   * ilość i cena za sztukę — razem albo wcale (sama nazwa = tylko obserwowanie ceny),
   * data — RRRR-MM-DD albo DD.MM.RRRR; pusta = dzisiaj,
-  * typ — kupno (domyślnie) albo sprzedaż.
+  * typ — kupno (domyślnie) albo sprzedaż,
+  * rynek — steam albo csfloat (przy kupnie; puste = domyślny rynek z panelu).
 
 Import jest „wszystko albo nic”: przy jakimkolwiek błędzie nic nie jest zapisywane.
 """
@@ -47,6 +48,7 @@ class Row:
     quantity: int | None
     unit_price: int | None
     day: str | None
+    market: str | None = None
 
 
 def parse_name(text: str, default_appid: int = 730) -> tuple[int, str]:
@@ -110,6 +112,21 @@ def parse_kind(text: str) -> str:
     raise InputError(f"nieznany typ: „{text}” (kupno albo sprzedaż)")
 
 
+CSFLOAT_WORDS = {"csfloat", "cs float", "float", "cf", "csf"}
+STEAM_WORDS = {"steam", "scm", "s"}
+
+
+def parse_market(text: str) -> str | None:
+    t = (text or "").strip().lower()
+    if not t:
+        return None
+    if t in CSFLOAT_WORDS:
+        return "csfloat"
+    if t in STEAM_WORDS:
+        return "steam"
+    raise InputError(f"nieznany rynek: „{text}” (steam albo csfloat)")
+
+
 def _delimiter(text: str) -> str:
     first = next((line for line in text.splitlines() if line.strip()), "")
     if ";" in first:
@@ -131,8 +148,8 @@ def parse_csv(text: str, today: str | None = None, default_appid: int = 730) -> 
             continue
         if n == 1 and cells[0].lower() in HEADER_WORDS:
             continue
-        cells += [""] * (5 - len(cells))
-        name, qty, price, day, kind = cells[:5]
+        cells += [""] * (6 - len(cells))
+        name, qty, price, day, kind, market = cells[:6]
         try:
             appid, name = parse_name(name, default_appid)
             if not qty and not price:
@@ -142,8 +159,9 @@ def parse_csv(text: str, today: str | None = None, default_appid: int = 730) -> 
                 continue
             if not qty or not price:
                 raise InputError("podaj i ilość, i cenę za sztukę (albo samą nazwę, żeby tylko obserwować)")
-            rows.append(Row(n, appid, name, parse_kind(kind), parse_quantity(qty), parse_amount(price),
-                            parse_day(day, today)))
+            row_kind = parse_kind(kind)
+            rows.append(Row(n, appid, name, row_kind, parse_quantity(qty), parse_amount(price),
+                            parse_day(day, today), parse_market(market) if row_kind == "buy" else None))
         except InputError as err:
             errors.append(f"wiersz {n}: {err}")
     return rows, errors
@@ -206,7 +224,7 @@ def export_csv(conn: sqlite3.Connection) -> str:
 
     out = io.StringIO()
     writer = csv.writer(out, delimiter=";", lineterminator="\r\n")
-    writer.writerow(["nazwa", "ilość", "cena", "data", "typ"])
+    writer.writerow(["nazwa", "ilość", "cena", "data", "typ", "rynek"])
     items = {i.id: i for i in db.list_items(conn)}
 
     def name_of(item) -> str:
@@ -221,10 +239,10 @@ def export_csv(conn: sqlite3.Connection) -> str:
             continue
         with_tx.add(item.id)
         writer.writerow([name_of(item), t.quantity, _fmt_amount(t.unit_price), t.date,
-                         "kupno" if t.kind == "buy" else "sprzedaż"])
+                         "kupno" if t.kind == "buy" else "sprzedaż", t.market or ""])
     for item in sorted(items.values(), key=lambda i: i.name.lower()):
         if item.id not in with_tx:
-            writer.writerow([name_of(item), "", "", "", ""])
+            writer.writerow([name_of(item), "", "", "", "", ""])
     return "\ufeff" + out.getvalue()  # BOM, żeby Excel poprawnie pokazał polskie znaki i ™/★
 
 
@@ -245,7 +263,7 @@ def apply_rows(conn: sqlite3.Connection, rows: list[Row]) -> ImportResult:
                 watch += 1
                 continue
             db.add_transaction(conn, item_id, r.kind, r.quantity, r.unit_price, r.day,
-                               note="import CSV", commit=False)
+                               note="import CSV", commit=False, market=r.market)
             tx += 1
     after = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
     return ImportResult(new_items=after - before, transactions=tx, watch_only=watch)

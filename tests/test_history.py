@@ -249,6 +249,29 @@ class WorkerHistoryTests(unittest.TestCase):
         june = {p.day: p for p in series}["2024-06-15"]
         self.assertEqual((june.invested, june.value), (1500, 10 * 140))  # cena z 14.06 (1,40 zł) przechodzi dalej
 
+    def test_history_goes_before_routine_refresh(self):
+        m = FakeMarket()
+        m.history_script = [self.pln_history()]
+        w = Worker(self.conn, m, self.config, clock=self.clock)
+        now = datetime.fromtimestamp(self.clock.now, tz=UTC)
+        db.save_price(self.conn, self.item, "PLN", 160, 150, 5, when=now - timedelta(hours=13))
+        with self.conn:
+            self.conn.execute("UPDATE items SET last_ok_at = ?", (db.iso(now - timedelta(hours=13)),))
+        w.step()
+        self.assertEqual((len(m.calls), m.history_calls), (0, ["Clutch Case"]))  # cena 13 h może poczekać
+        self.clock.advance(61)
+        w.step()
+        self.assertEqual(len(m.calls), 1)  # historia pobrana, teraz zwykła cena
+
+    def test_very_old_price_goes_before_history(self):
+        m = FakeMarket()
+        w = Worker(self.conn, m, self.config, clock=self.clock)
+        now = datetime.fromtimestamp(self.clock.now, tz=UTC)
+        with self.conn:
+            self.conn.execute("UPDATE items SET last_ok_at = ?", (db.iso(now - timedelta(hours=40)),))
+        w.step()
+        self.assertEqual((len(m.calls), len(m.history_calls)), (1, 0))
+
     def test_older_purchase_requeues_history(self):
         history.mark(self.conn, self.item, "ok", db.now_utc(), from_day="2024-06-08")
         self.assertEqual(history.pending(self.conn, db.now_utc(), "2026-12-12"), [])
@@ -302,6 +325,25 @@ class WorkerHistoryTests(unittest.TestCase):
         row = self.conn.execute("SELECT history_status FROM items").fetchone()
         self.assertIsNone(row["history_status"])
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM prices").fetchone()[0], 0)
+
+
+class MigrationV4Tests(unittest.TestCase):
+    def test_v4_database_gets_market_column(self):
+        tmp = TempDB()
+        try:
+            conn = db.connect(tmp.path)
+            item = db.ensure_item(conn, "A")
+            db.add_transaction(conn, item, "buy", 1, 100, "2025-01-01")
+            conn.execute("ALTER TABLE transactions DROP COLUMN market")
+            conn.execute("PRAGMA user_version = 4")
+            conn.commit()
+            conn.close()
+            conn = db.connect(tmp.path)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
+            self.assertIsNone(db.list_transactions(conn)[0].market)
+            conn.close()
+        finally:
+            tmp.cleanup()
 
 
 class MigrationTests(unittest.TestCase):

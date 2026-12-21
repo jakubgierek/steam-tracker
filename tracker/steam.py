@@ -38,7 +38,7 @@ CURRENCY_CODES = {"USD": 1, "GBP": 2, "EUR": 3, "CHF": 4, "PLN": 6}
 # waluty, w których Steam może podać historię (i które NBP ma w tabeli A)
 STEAM_CURRENCIES = {1: "USD", 2: "GBP", 3: "EUR", 4: "CHF", 6: "PLN", 7: "BRL", 9: "NOK", 20: "CAD", 21: "AUD"}
 
-USER_AGENT = "steam-tracker/0.5 (prywatny tracker cen; github.com/jakubgierek)"
+USER_AGENT = "steam-tracker/0.6 (prywatny tracker cen; github.com/jakubgierek)"
 
 
 _LISTING_URL = re.compile(r"steamcommunity\.com/market/listings/(\d+)/([^?#]+)", re.IGNORECASE)

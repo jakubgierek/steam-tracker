@@ -27,8 +27,13 @@ WINDOWS = [("last_7_days", "7d", 3), ("last_30_days", "30d", 3), ("last_90_days"
 USER_AGENT = "steam-tracker (prywatny tracker portfela; github.com/jakubgierek)"
 
 
+BLOCKED_RETRY_HOURS = 24.0  # Skinport (Cloudflare) blokuje adres serwera — nie pytamy częściej
+
+
 class SkinportError(Exception):
-    pass
+    def __init__(self, message: str, blocked: bool = False):
+        super().__init__(message)
+        self.blocked = blocked
 
 
 @dataclass(frozen=True)
@@ -113,6 +118,10 @@ def fetch(currency: str, session: requests.Session | None = None, timeout: float
         raise SkinportError(f"brak połączenia ze Skinportem ({err.__class__.__name__})") from err
     if res.status_code == 429:
         raise SkinportError("Skinport: za dużo zapytań (429) — spróbuję później")
+    if res.status_code == 403:
+        # strona HTML od Cloudflare zamiast odpowiedzi API: adres IP serwera jest zablokowany
+        raise SkinportError("Skinport blokuje zapytania z tego serwera (403 od Cloudflare) — "
+                            "ponawiam raz na dobę", blocked=True)
     if res.status_code != 200:
         raise SkinportError(f"Skinport odpowiedział HTTP {res.status_code}")
     try:
@@ -132,7 +141,7 @@ def refresh(conn: sqlite3.Connection, currency: str, session: requests.Session |
     try:
         found = fetch(currency, session)
     except SkinportError as err:
-        db.set_meta(conn, {"skinport_error": str(err)})
+        db.set_meta(conn, {"skinport_error": str(err), "skinport_blocked": int(err.blocked)})
         raise
     items = conn.execute("SELECT id, market_hash_name AS name FROM items WHERE appid = 730").fetchall()
     rows, missing = [], 0
@@ -143,8 +152,8 @@ def refresh(conn: sqlite3.Connection, currency: str, session: requests.Session |
             continue
         rows.append((it["id"], round(q.price * 100), q.volume, q.window))
     db.save_cash_prices(conn, rows, currency, now, tz)
-    db.set_meta(conn, {"skinport_updated_at": db.iso(now), "skinport_error": "", "skinport_priced": len(rows),
-                       "skinport_missing": missing})
+    db.set_meta(conn, {"skinport_updated_at": db.iso(now), "skinport_error": "", "skinport_blocked": 0,
+                       "skinport_priced": len(rows), "skinport_missing": missing})
     return len(rows), missing
 
 
@@ -157,6 +166,8 @@ def needs_refresh(conn: sqlite3.Connection, max_age_hours: float, retry_minutes:
         return False  # limit Skinporta: 8 zapytań na 5 minut
     if db.get_meta(conn, "skinport_refresh_requested") == "1":
         return True
+    if db.get_meta(conn, "skinport_blocked") == "1":
+        return since_attempt is None or since_attempt >= BLOCKED_RETRY_HOURS * 60
     updated = db.from_iso(db.get_meta(conn, "skinport_updated_at"))
     if updated is None or (now - updated).total_seconds() > max_age_hours * 3600:
         return since_attempt is None or since_attempt >= retry_minutes
@@ -172,6 +183,7 @@ def info(conn: sqlite3.Connection) -> dict:
     return {
         "updated_at": db.from_iso(db.get_meta(conn, "skinport_updated_at")),
         "error": db.get_meta(conn, "skinport_error") or None,
+        "blocked": db.get_meta(conn, "skinport_blocked") == "1",
         "priced": num("skinport_priced"),
         "missing": num("skinport_missing"),
     }

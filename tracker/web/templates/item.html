@@ -49,7 +49,7 @@
     <div class="tile-value">{% if pos.price_source == 'estimate' %}≈ {% endif %}{{ pos.price | zl }}</div>
     <div class="tile-sub">
       {% if pos.price_source == 'skinport' %}Skinport, mediana {{ pos.cash.win }} · {{ pos.cash.volume }} sprzedaży
-      {% elif pos.price_source == 'estimate' %}szacunek: Steam × {{ pos.ratio | num(2) }} (brak sprzedaży na Skinporcie)
+      {% elif pos.price_source == 'estimate' %}szacunek: Steam × {{ pos.ratio | num(2) }} · <a href="/status#wycena" title="{{ ratio_label(pos.ratio_kind) }}">skąd?</a>
       {% elif pos.price_source == 'lowest' %}najniższa oferta na Steamie (brak mediany)
       {% else %}mediana Steam · najniższa oferta: {{ item.lowest | zl }}{% endif %}
     </div>
@@ -84,8 +84,8 @@
   {% if prices %}
   {% set m = price_meta %}
   <div class="legend" aria-hidden="true">
-    {% if m.cash_from %}
-    <span><i class="key key-value"></i>Wycena (Skinport)</span>
+    {% if m.cash_from or m.ratio %}
+    <span><i class="key key-value"></i>{% if m.has_cash %}Wycena (Skinport){% else %}Wycena (Steam × {{ m.ratio | num(2) }}){% endif %}</span>
     <span><i class="key key-lowest"></i>Mediana na Steamie</span>
     {% else %}
     <span><i class="key key-value"></i>Mediana transakcji</span>
@@ -94,17 +94,18 @@
     {% if pos.avg_cost %}<span><i class="key key-invested"></i>Twoja śr. cena zakupu</span>{% endif %}
   </div>
   <div id="price-chart" class="chart" role="img" aria-label="Wykres ceny przedmiotu w czasie"></div>
-  {% if m.history_from or (m.cash_from and m.estimated) %}
+  {% if m.history_from or m.estimated %}
   <p class="chart-note">
     {% if m.history_from %}Od {{ m.history_from | pl_date }}{% if m.live_from %} do {{ m.live_from | pl_date }}{% endif %}: dzienne mediany z historii sprzedaży Steama{% if hist_currency and hist_currency != currency %}, przeliczone z {{ hist_currency }} kursem NBP{% endif %}.{% endif %}
-    {% if m.cash_from and m.estimated %}Przed {{ m.cash_from | pl_date }} wycena to mediana Steama × {{ m.ratio | num(2) }} ({% if m.ratio_kind == 'item' %}stosunek Skinport/Steam tego przedmiotu z pierwszego dnia z obiema cenami{% else %}typowy stosunek Skinport/Steam w portfelu{% endif %}).{% endif %}
+    {% if m.cash_from and m.estimated %}Przed {{ m.cash_from | pl_date }} wycena to mediana Steama × {{ m.ratio | num(2) }} ({% if m.ratio_kind == 'item' %}stosunek Skinport/Steam tego przedmiotu z pierwszego dnia z obiema cenami{% else %}{{ ratio_label(pos.ratio_kind) }}{% endif %}).
+    {% elif m.estimated %}Wycena to mediana Steama × {{ m.ratio | num(2) }} ({{ ratio_label(pos.ratio_kind) }}).{% endif %}
   </p>
   {% endif %}
   <details class="table-view">
     <summary>Historia cen w tabeli</summary>
-    <div class="table-scroll"><table class="data"><thead><tr><th>Dzień</th>{% if m.cash_from %}<th class="num">Wycena</th>{% endif %}<th class="num">Mediana Steam</th><th class="num">Najniższa</th><th class="num">Sprzedaż</th></tr></thead><tbody id="price-table"></tbody></table></div>
+    <div class="table-scroll"><table class="data"><thead><tr><th>Dzień</th>{% if m.cash_from or m.ratio %}<th class="num">Wycena</th>{% endif %}<th class="num">Mediana Steam</th><th class="num">Najniższa</th><th class="num">Sprzedaż</th></tr></thead><tbody id="price-table"></tbody></table></div>
   </details>
-  <script type="application/json" id="price-data">{{ {"prices": prices, "avg": pos.avg_cost} | tojson }}</script>
+  <script type="application/json" id="price-data">{{ {"prices": prices, "avg": pos.avg_cost, "mixed": price_meta.has_cash} | tojson }}</script>
   {% else %}
   <p class="empty">Jeszcze bez cen — worker pobierze je przy najbliższym zapytaniu.</p>
   {% endif %}
@@ -115,16 +116,20 @@
     <h2 id="tx-title">Transakcje</h2>
     {% if txs %}
     <div class="table-scroll">
-      <table class="data">
-        <thead><tr><th>Data</th><th>Rodzaj</th><th class="num">Ilość</th><th class="num">Cena/szt.</th><th class="num">Razem</th><th><span class="sr-only">Akcje</span></th></tr></thead>
+      <table class="data tx">
+        <thead><tr><th>Data</th><th>Rodzaj</th><th class="num">Ilość</th><th class="num">Cena/szt.</th><th class="m-hide">Rynek</th><th><span class="sr-only">Akcje</span></th></tr></thead>
         <tbody>
         {% for t in txs %}
           <tr>
             <td>{{ t.date | pl_date }}</td>
-            <td>{{ 'kupno' if t.kind == 'buy' else 'sprzedaż' }}{% if t.estimated %} <span class="badge badge-warn">≈ szacunkowa</span>{% endif %}{% if t.note %}<div class="muted small">{{ t.note }}</div>{% endif %}</td>
+            <td>{{ 'kupno' if t.kind == 'buy' else 'sprzedaż' }}{% set lot0 = lots.get(t.id) %}{% if lot0 %}<span class="m-only muted small">{{ 'CSFloat ' ~ (lot0.ratio | num(2) if lot0.ratio else '?') if lot0.market == 'csfloat' else 'Steam' }}</span>{% endif %}{% if t.estimated %} <span class="badge badge-warn">≈ szacunkowa</span>{% endif %}{% if t.note %}<div class="muted small">{{ t.note }}</div>{% endif %}</td>
             <td class="num">{{ t.quantity }}</td>
-            <td class="num">{{ t.unit_price | zl }}</td>
-            <td class="num">{{ (t.unit_price * t.quantity) | zl }}</td>
+            <td class="num">{{ t.unit_price | zl }}{% if t.quantity > 1 %}<div class="muted small">razem {{ (t.unit_price * t.quantity) | zl }}</div>{% endif %}</td>
+            {% set lot = lots.get(t.id) %}
+            {% set dflt = '' if t.market else ' · rynek domyślny (zmień w edycji)' %}
+            <td class="nowrap m-hide">{% if not lot %}<span class="muted">—</span>
+              {% elif lot.market == 'csfloat' %}<span class="badge" title="{% if lot.own %}Twoja cena {{ lot.paid | zl }} / cena Steama tego dnia {{ lot.steam_then | zl }}{% else %}brak ceny Steama z dnia zakupu — mnożnik zastępczy{% endif %}{{ dflt }}">CSFloat {% if lot.ratio %}{{ lot.ratio | num(2) }}{% else %}?{% endif %}</span>
+              {% else %}<span class="badge" title="wycena po cenie Steama{{ dflt }}">Steam</span>{% endif %}</td>
             <td class="row-actions">
               <a href="/tx/{{ t.id }}/edit">edytuj</a>
               <form method="post" action="/tx/{{ t.id }}/delete" data-confirm="Usunąć tę transakcję?"><button type="submit" class="link-danger">usuń</button></form>
@@ -156,7 +161,9 @@
         <label>Data<input name="date" type="date" value="{{ form.date or today }}" max="{{ today }}"></label>
         <label>Notatka<input name="note" value="{{ form.note or '' }}" maxlength="200" autocomplete="off"></label>
       </div>
-      <p class="muted small">Przy sprzedaży wpisz kwotę, którą dostałeś za sztukę (po prowizji Steama).</p>
+      {% set csf = (form.csfloat if form.posted else (form.csfloat if form.csfloat is defined else default_market == 'csfloat')) %}
+      <label class="check"><input type="checkbox" name="csfloat" value="1" {% if csf %}checked{% endif %}> Kupione na CSFloacie (przy kupnie)</label>
+      <p class="muted small">Przy sprzedaży wpisz kwotę, którą dostałeś za sztukę (po prowizji rynku).</p>
       <button class="btn" type="submit">Zapisz</button>
     </form>
   </section>

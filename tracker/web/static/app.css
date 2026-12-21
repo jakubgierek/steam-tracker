@@ -165,6 +165,12 @@ code { background: var(--card-strong); padding: 0.1em 0.35em; border-radius: 6px
 .hero-note { margin-top: 0.85rem; font-size: 0.82rem; color: var(--text-2); }
 .chart-note { margin: 0.35rem 0 0; font-size: 0.8rem; color: var(--text-2); line-height: 1.5; }
 .approx { color: var(--text-3); margin-right: 0.2em; font-weight: 500; }
+.nowrap { white-space: nowrap; }
+.ratio-form { display: flex; align-items: flex-end; gap: 0.6rem; flex-wrap: wrap; margin: 0.4rem 0 0.9rem; }
+.ratio-form label { display: grid; gap: 0.35rem; font-size: 0.85rem; color: var(--text-2); }
+.ratio-form input { width: 9rem; font: inherit; color: var(--text); background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--line); border-radius: 12px; padding: 0.6rem 0.8rem; }
+.ratio-form input:focus { outline: none; border-color: rgba(129, 140, 248, 0.6); box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.18); }
 .empty { color: var(--text-2); padding: 1.25rem 0; margin: 0; }
 .crumbs { margin: 0 0 0.8rem; font-size: 0.9rem; }
 .crumbs a { color: var(--text-2); text-decoration: none; }
@@ -381,8 +387,8 @@ sup { color: var(--text-3); }
   .item-img { width: 84px; height: 63px; }
   table.positions { font-size: 0.88rem; }
   table.positions td:first-child { min-width: 0; overflow-wrap: anywhere; }
-  table.positions .m-hide { display: none; }
-  table.positions .m-only { display: block; font-weight: 400; }
+  table.positions .m-hide, table.tx .m-hide { display: none; }
+  table.positions .m-only, table.tx .m-only { display: block; font-weight: 400; }
   table.positions th, table.positions td { padding-left: 0.4rem; padding-right: 0.4rem; }
   .thumb { width: 36px; height: 27px; padding: 2px; border-radius: 8px; }
   .name-cell { gap: 0.6rem; align-items: flex-start; }

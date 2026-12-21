@@ -80,7 +80,7 @@ def print_positions(conn, currency: str, tz: str, show_all: bool) -> None:
         elif p.item.status == "no_data":
             flag += "  ! Steam nie podał ceny"
         if p.price_source == "estimate":
-            flag += "  ≈ szacunek (brak sprzedaży na Skinporcie)"
+            flag += f"  ≈ Steam × {p.ratio:.2f}".replace(".", ",")
         print(
             f"{_short(p.item.name, name_w):<{name_w}}  {p.qty:>5}  {format_money(p.avg_cost, currency):>11}  "
             f"{format_money(p.price, currency):>11}  {format_money(p.value, currency):>13}  "
@@ -89,8 +89,9 @@ def print_positions(conn, currency: str, tz: str, show_all: bool) -> None:
         )
     s = portfolio.summarize(items)
     print("─" * len(header))
-    print(f"Wartość:               {format_money(s.value, currency)}"
-          + ("  (Skinport, mediana sprzedaży)" if s.cash_priced else "  (mediana Steam)"))
+    note = ("  (Skinport, mediana sprzedaży)" if s.cash_priced
+            else "  (Steam × mnożnik, python -m tracker ratio)" if s.cash_estimated else "  (mediana Steam)")
+    print(f"Wartość:               {format_money(s.value, currency)}{note}")
     if s.cash_priced or s.cash_estimated:
         print(f"Wartość wg Steama:     {format_money(s.steam_value, currency)}")
     print(f"Zainwestowano:         {format_money(s.invested, currency)}")
@@ -151,7 +152,7 @@ def cmd_buy_sell(args, conn, currency: str, tz: str) -> int:
     if name is None:
         return EXIT_ERROR
     item_id = db.ensure_item(conn, name, appid)
-    db.add_transaction(conn, item_id, "buy", qty, price, day, note=args.note)
+    db.add_transaction(conn, item_id, "buy", qty, price, day, note=args.note, market=getattr(args, "market", None))
     print(f"Zakup: {name} × {qty} po {format_money(price, currency)} ({day})")
     print("Cenę z rynku pobierze worker (albo teraz: python -m tracker update).")
     return EXIT_OK
@@ -385,8 +386,8 @@ def cmd_backfill(args, conn, currency: str, tz: str) -> int:
     """Historia cen ze Steama: jeden przedmiot od razu (z wynikiem na ekranie) albo wszystkie do kolejki."""
     if args.all:
         n = history.reset(conn)
-        print(f"Historia w kolejce dla {n} przedmiotów. Worker pobiera ją w wolnych chwilach, "
-              f"jeden przedmiot na zapytanie (domyślnie co minutę).")
+        print(f"Historia w kolejce dla {n} przedmiotów. Worker pobiera ją przed zwykłym odświeżeniem cen, "
+              f"jeden przedmiot na zapytanie (domyślnie co minutę, czyli ok. {n} min).")
         return EXIT_OK
     if not args.name:
         print("Podaj nazwę przedmiotu albo --all.", file=sys.stderr)
@@ -460,6 +461,48 @@ def cmd_skinport(args, conn, currency: str, tz: str) -> int:
     return EXIT_OK
 
 
+def cmd_ratio(args, conn, *_):
+    """Mnożnik zastępczy (dla zakupów z CSFloata bez ceny Steama z dnia zakupu): pokaż, ustaw, „auto”."""
+    if args.value:
+        if args.value.lower() == "auto":
+            with conn:
+                conn.execute("DELETE FROM meta WHERE key = ?", (portfolio.MANUAL_RATIO_KEY,))
+        else:
+            try:
+                value = float(args.value.replace(",", "."))
+            except ValueError:
+                value = 0.0
+            if not 0.1 <= value <= 2.0:
+                print("Mnożnik musi być liczbą od 0,1 do 2, np. 0,75 (albo „auto”).", file=sys.stderr)
+                return EXIT_ERROR
+            db.set_meta(conn, {portfolio.MANUAL_RATIO_KEY: round(value, 4)})
+        with conn:
+            db.bump_revision(conn)
+    _print_valuation(conn)
+    return EXIT_OK
+
+
+def _print_valuation(conn) -> None:
+    _, r = portfolio.lots(conn)
+
+    def fmt(v):
+        return f"{v:.2f}".replace(".", ",") if v else "—"
+    print(f"Domyślny rynek zakupów:  {'CSFloat' if r.default_market == 'csfloat' else 'Steam'}"
+          "  (zmiana: python -m tracker market csfloat|steam)")
+    print(f"Zakupy:                  {r.csfloat_total} z CSFloata, {r.steam_total} ze Steama")
+    print(f"CSFloat / Steam:         {fmt(r.median)}  (mediana z {r.csfloat_n} zakupów z ceną Steama z dnia zakupu)")
+    kind = {"manual": "ręczny", "purchases": "mediana zakupów"}.get(r.fallback_kind, "brak")
+    print(f"Mnożnik zastępczy:       {fmt(r.fallback)}  ({kind}; ręcznie: python -m tracker ratio 0,75 / auto)")
+
+
+def cmd_market(args, conn, *_):
+    """Domyślny rynek zakupów (dla zakupów bez zaznaczonego rynku)."""
+    if args.market:
+        db.set_default_market(conn, args.market)
+    _print_valuation(conn)
+    return EXIT_OK
+
+
 def cmd_backup(args, conn, *_):
     target_dir = Path(args.dir) if args.dir else Path(args.db).resolve().parent / "backups"
     day = db.today()
@@ -495,6 +538,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--note", help="notatka")
         p.add_argument("--appid", type=int, default=730, help="gra (730 = CS2, 440 = TF2, 570 = Dota 2)")
         p.add_argument("--force", action="store_true", help="dodaj także nazwę spoza katalogu")
+        if name == "buy":
+            p.add_argument("--market", choices=["steam", "csfloat"], help="gdzie kupione (domyślnie: domyślny rynek)")
 
     p = sub.add_parser("watch", help="obserwuj cenę bez zakupu")
     p.add_argument("name")
@@ -551,6 +596,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("skinport", help="pobierz teraz ceny gotówkowe ze Skinporta")
 
+    p = sub.add_parser("ratio", help="mnożnik zastępczy wyceny zakupów z CSFloata")
+    p.add_argument("value", nargs="?", help="np. 0,75 — ustaw ręcznie; „auto” — licz z zakupów; bez wartości: pokaż")
+
+    p = sub.add_parser("market", help="domyślny rynek zakupów (steam albo csfloat)")
+    p.add_argument("market", nargs="?", choices=["steam", "csfloat"])
+
     p = sub.add_parser("backup", help="kopia zapasowa bazy")
     p.add_argument("--dir", default=os.environ.get("STEAM_TRACKER_BACKUP_DIR"),
                    help="folder na kopie (domyślnie backups/ obok bazy)")
@@ -562,6 +613,7 @@ COMMANDS = {
     "buy": cmd_buy_sell, "add": cmd_buy_sell, "sell": cmd_buy_sell, "watch": cmd_watch, "remove": cmd_remove,
     "tx": cmd_tx, "history": cmd_history, "rename": cmd_rename, "catalog": cmd_catalog, "export": cmd_export, "import": cmd_import, "update": cmd_update, "worker": cmd_worker,
     "web": cmd_web, "status": cmd_status, "backup": cmd_backup, "backfill": cmd_backfill, "skinport": cmd_skinport,
+    "ratio": cmd_ratio, "market": cmd_market,
 }
 
 

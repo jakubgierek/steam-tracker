@@ -5,10 +5,11 @@ a sprzedaż zdejmuje z kosztu tyle, ile wynosi średnia cena zakupu × sprzedane
 Różnica między ceną sprzedaży a tym kosztem to zysk zrealizowany.
 
 Wycena (cena „gotówkowa”, czyli ile przedmiot jest wart za prawdziwe pieniądze):
-  1. mediana sprzedaży na Skinporcie (moduł `skinport`),
-  2. bez ceny na Skinporcie: cena Steama × typowy stosunek Skinport/Steam w portfelu
-     (oznaczone jako szacunek),
-  3. bez żadnych cen ze Skinporta (np. wyłączony): cena Steama.
+  1. mediana sprzedaży na Skinporcie (moduł `skinport`), jeśli Skinport jest dostępny,
+  2. inaczej cena Steama × mnożnik przedmiotu (oznaczone jako szacunek). Każdy zakup ma rynek:
+     Steam (mnożnik 1) albo CSFloat (mnożnik = cena zakupu / cena Steama z dnia zakupu).
+     Mnożnik przedmiotu to średnia mnożników jego zakupów ważona liczbą sztuk. Zakup z CSFloata
+     bez ceny Steama z tamtego dnia dostaje mnożnik zastępczy (ręczny albo medianę pozostałych).
 Cena Steama to mediana ostatnich transakcji, a gdy jej nie ma — najniższa oferta.
 Na wykresie dni sprzed pierwszej ceny ze Skinporta liczymy z historii Steama przeskalowanej
 stosunkiem Skinport/Steam z pierwszego dnia, w którym są obie ceny tego przedmiotu.
@@ -48,6 +49,118 @@ def typical_ratio(pairs) -> float | None:
     """Mediana stosunków Skinport/Steam z par (cena gotówkowa, cena Steama)."""
     ratios = [r for r in (_ratio(c, st) for c, st in pairs) if r is not None]
     return _median(ratios) if ratios else None
+
+
+MANUAL_RATIO_KEY = "cash_ratio_manual"
+RATIO_LOOKBACK_DAYS = 7  # cena Steama najwyżej tyle dni przed zakupem
+
+
+@dataclass
+class Lot:
+    """Jeden zakup i jego stosunek do ceny Steama z dnia zakupu."""
+
+    tx_id: int
+    item_id: int
+    day: str
+    quantity: int
+    paid: int
+    market: str  # steam | csfloat (już z domyślnym rynkiem)
+    steam_then: int | None  # cena Steama z dnia zakupu (albo kilku dni przed)
+    own: float | None  # cena zakupu / cena Steama wtedy (tylko CSFloat)
+    ratio: float | None = None  # mnożnik użyty w wycenie (z zastępczym, gdy brak własnego)
+
+
+@dataclass
+class RatioInfo:
+    """Jak liczona jest wycena gotówkowa zakupów z CSFloata."""
+
+    default_market: str = "steam"
+    fallback: float | None = None  # mnożnik dla zakupów z CSFloata bez ceny Steama z dnia zakupu
+    fallback_kind: str | None = None  # manual | purchases
+    manual: float | None = None
+    median: float | None = None  # mediana własnych stosunków zakupów z CSFloata
+    csfloat_n: int = 0  # zakupy z CSFloata z ceną Steama z dnia zakupu
+    csfloat_total: int = 0
+    steam_total: int = 0
+
+    @property
+    def active(self) -> bool:
+        return self.csfloat_total > 0
+
+
+def lots(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[list[Lot], RatioInfo]:
+    """Zakupy z mnożnikami: Steam = 1, CSFloat = cena zakupu / cena Steama z dnia zakupu.
+
+    Zakup z CSFloata bez ceny Steama z tamtego dnia (np. historia jeszcze się nie pobrała)
+    dostaje mnożnik zastępczy: ręczny albo medianę pozostałych zakupów z CSFloata.
+    """
+    info = RatioInfo(default_market=db.default_market(conn))
+    manual = db.get_meta(conn, MANUAL_RATIO_KEY)
+    try:
+        info.manual = float(manual) if manual else None
+    except ValueError:
+        info.manual = None
+    rows = conn.execute(
+        "SELECT t.id, t.item_id, t.date, t.quantity, t.unit_price, COALESCE(t.market, ?) AS market, "
+        "(SELECT COALESCE(p.median, p.lowest) FROM prices p WHERE p.item_id = t.item_id AND p.day <= t.date "
+        "  AND p.day >= date(t.date, ?) AND COALESCE(p.median, p.lowest) IS NOT NULL "
+        "  ORDER BY p.day DESC, p.id DESC LIMIT 1) AS steam "
+        "FROM transactions t WHERE t.kind = 'buy' ORDER BY t.date, t.id",
+        (info.default_market, f"-{RATIO_LOOKBACK_DAYS} days"),
+    ).fetchall()
+    out = []
+    for r in rows:
+        own = None
+        if r["market"] == "csfloat" and r["unit_price"] > 0 and r["steam"]:
+            own = _ratio(r["unit_price"], r["steam"])
+            if own is not None:
+                own = min(own, 1.0)  # drożej niż na Steamie: wycena nie wyżej niż cena Steama
+        out.append(Lot(r["id"], r["item_id"], r["date"], r["quantity"], r["unit_price"], r["market"],
+                       r["steam"], own))
+    csf = [lot for lot in out if lot.market == "csfloat"]
+    info.csfloat_total = len(csf)
+    info.steam_total = len(out) - len(csf)
+    owns = [lot.own for lot in csf if lot.own is not None]
+    info.csfloat_n = len(owns)
+    info.median = _median(owns) if owns else None
+    if info.manual:
+        info.fallback, info.fallback_kind = info.manual, "manual"
+    elif info.median:
+        info.fallback, info.fallback_kind = info.median, "purchases"
+    for lot in out:
+        lot.ratio = 1.0 if lot.market == "steam" else (lot.own if lot.own is not None else info.fallback)
+    if item_id is not None:
+        out = [lot for lot in out if lot.item_id == item_id]
+    return out, info
+
+
+class _RatioMix:
+    """Mnożnik przedmiotu: średnia mnożników zakupów ważona liczbą sztuk."""
+
+    __slots__ = ("q", "qr")
+
+    def __init__(self):
+        self.q = 0
+        self.qr = 0.0
+
+    def add(self, lot: Lot) -> None:
+        if lot.ratio is not None:
+            self.q += lot.quantity
+            self.qr += lot.quantity * lot.ratio
+
+    @property
+    def value(self) -> float | None:
+        if not self.q:
+            return None
+        r = self.qr / self.q
+        return None if r > 0.999 else r  # same zakupy na Steamie: zwykła cena Steama
+
+
+def item_ratios(lot_list: list[Lot]) -> dict[int, float | None]:
+    mixes: dict[int, _RatioMix] = {}
+    for lot in lot_list:
+        mixes.setdefault(lot.item_id, _RatioMix()).add(lot)
+    return {item_id: m.value for item_id, m in mixes.items()}
 
 
 @dataclass
@@ -104,7 +217,8 @@ class Position:
     estimated: bool = False  # któraś cena zakupu jest szacunkowa
     tx_count: int = 0
     cash: sqlite3.Row | None = None  # ostatnia cena ze Skinporta (price, day, volume, win)
-    ratio: float | None = None  # typowy stosunek Skinport/Steam w portfelu (do szacunku)
+    ratio: float | None = None  # mnożnik ceny Steama do szacunku wyceny gotówkowej
+    ratio_kind: str | None = None  # manual | skinport | purchases
 
     @property
     def steam_price(self) -> int | None:
@@ -196,13 +310,15 @@ class Position:
         return 1.0 + math.log1p(max(value or 0, 0) / 100)
 
 
-def _attach_cash(conn: sqlite3.Connection, positions_: list[Position], all_items: list[db.Item] | None = None) -> None:
+def _attach_cash(conn: sqlite3.Connection, positions_: list[Position], lot_list: list[Lot] | None = None) -> None:
     cash = db.latest_cash(conn)
-    items = all_items if all_items is not None else [p.item for p in positions_]
-    ratio = typical_ratio((cash[i.id]["price"], valuation(i.median, i.lowest)) for i in items if i.id in cash)
+    if lot_list is None:
+        lot_list, _ = lots(conn)
+    ratios = item_ratios(lot_list)
     for p in positions_:
         p.cash = cash.get(p.item.id)
-        p.ratio = ratio
+        p.ratio = ratios.get(p.item.id)
+        p.ratio_kind = "lots" if p.ratio else None
 
 
 def positions(conn: sqlite3.Connection) -> list[Position]:
@@ -229,7 +345,7 @@ def position(conn: sqlite3.Connection, item_id: int) -> Position | None:
         pos.holding.apply(tx.kind, tx.quantity, tx.unit_price)
         pos.tx_count += 1
         pos.estimated = pos.estimated or bool(tx.estimated)
-    _attach_cash(conn, [pos], db.list_items(conn))
+    _attach_cash(conn, [pos], lots(conn, item_id)[0])
     return pos
 
 
@@ -310,7 +426,7 @@ class _Timeline:
         return self.steam[i][1] if i >= 0 else self.steam[0][1]
 
 
-def _timelines(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[dict[int, _Timeline], float | None]:
+def _timelines(conn: sqlite3.Connection, item_id: int | None = None) -> dict[int, _Timeline]:
     tls: dict[int, _Timeline] = {}
     for iid, day, lowest, median, _volume, _source in db.daily_closes(conn, item_id):  # krotki: szybciej niż Row
         price = median if median is not None else lowest
@@ -321,32 +437,39 @@ def _timelines(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[di
             tl.steam.append((day, price))
     for r in db.cash_rows(conn, item_id):
         tls.setdefault(r["item_id"], _Timeline()).cash.append((r["day"], r["price"]))
-    pairs = []
     for tl in tls.values():
         if tl.cash:
             tl.ratio = _ratio(tl.cash[0][1], tl.steam_at(tl.cash[0][0]))
-            pairs.append((tl.cash[-1][1], tl.steam_at(tl.cash[-1][0])))
-    return tls, typical_ratio(pairs)
+    return tls
 
 
-@dataclass
 class _ItemState:
-    holding: Holding = field(default_factory=Holding)
-    price: int | None = None  # wycena gotówkowa (albo jej szacunek)
-    steam: int | None = None
-    cash_active: bool = False
+    __slots__ = ("holding", "price", "steam", "cash", "mix")
 
-    def contribution(self) -> tuple[int, int, int]:
-        return self.holding.value_at(self.price), self.holding.cost, self.holding.value_at(self.steam)
+    def __init__(self):
+        self.holding = Holding()
+        self.price: int | None = None  # wycena gotówkowa (albo jej szacunek)
+        self.steam: int | None = None
+        self.cash: int | None = None  # ostatnia cena Skinporta
+        self.mix = _RatioMix()  # mnożnik z zakupów do tego dnia
+
+    def effective(self, junction: float | None) -> int | None:
+        if self.cash is not None:
+            return self.cash
+        if self.steam is None:
+            return None
+        r = junction or self.mix.value
+        return round(self.steam * r) if r else self.steam
 
 
 def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[SeriesPoint]:
     """Wartość portfela i zainwestowana kwota na koniec każdego dnia.
 
     Zaczyna się od pierwszego zakupu (albo pierwszej ceny, jeśli jest wcześniejsza).
-    Cena przedmiotu przechodzi na kolejne dni, dopóki nie pojawi się nowa.
+    Cena przedmiotu przechodzi na kolejne dni, dopóki nie pojawi się nowa. Mnożnik
+    przedmiotu (CSFloat/Steam) obejmuje zakupy do danego dnia.
     """
-    tls, global_ratio = _timelines(conn)
+    tls = _timelines(conn)
     if not tls:
         return []
     today = today or db.today()
@@ -357,6 +480,8 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
     start = min(firsts)
     if start > today:
         return []
+    lot_by_tx = {lot.tx_id: lot for lot in lots(conn)[0]}
+    junction = {item_id: tl.ratio for item_id, tl in tls.items()}
 
     # zdarzenia cenowe: (dzień, kolejność, przedmiot, rodzaj, cena) — w tym samym dniu Skinport po Steamie
     events = []
@@ -366,10 +491,7 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
     events.sort()
 
     states: dict[int, _ItemState] = {}
-
-    ratios = {item_id: (tl.ratio or global_ratio) for item_id, tl in tls.items()}
     value = invested = realized = steam_total = 0
-
     ti = ei = 0
     n_tx, n_ev = len(txs), len(events)
     out: list[SeriesPoint] = []
@@ -379,18 +501,20 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
         d = day.isoformat()
         while ti < n_tx and txs[ti].date <= d:
             t = txs[ti]
+            ti += 1
             st = states.get(t.item_id)
             if st is None:
                 st = states[t.item_id] = _ItemState()
-            old_v, old_c, old_s = st.contribution()
-            old_r = st.holding.realized
-            st.holding.apply(t.kind, t.quantity, t.unit_price)
-            new_v, new_c, new_s = st.contribution()
-            value += new_v - old_v
-            invested += new_c - old_c
-            steam_total += new_s - old_s
-            realized += st.holding.realized - old_r
-            ti += 1
+            h = st.holding
+            old_v, old_s, old_c, old_r = h.value_at(st.price), h.value_at(st.steam), h.cost, h.realized
+            h.apply(t.kind, t.quantity, t.unit_price)
+            if t.kind == "buy" and t.id in lot_by_tx:
+                st.mix.add(lot_by_tx[t.id])
+            st.price = st.effective(junction.get(t.item_id))
+            value += h.value_at(st.price) - old_v
+            steam_total += h.value_at(st.steam) - old_s
+            invested += h.cost - old_c
+            realized += h.realized - old_r
         while ei < n_ev and events[ei][0] <= d:
             _, _, item_id, kind, price = events[ei]
             ei += 1
@@ -398,20 +522,21 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
             if st is None:
                 st = states[item_id] = _ItemState()
             h = st.holding
+            if not h.qty:  # bez posiadanych sztuk cena nie zmienia wartości — tylko zapamiętujemy
+                if kind == "cash":
+                    st.cash = price
+                else:
+                    st.steam = price
+                st.price = st.effective(junction.get(item_id))
+                continue
+            old_v, old_s = h.value_at(st.price), h.value_at(st.steam)
             if kind == "cash":
-                new_price = price
-                st.cash_active = True
+                st.cash = price
             else:
-                if h.qty:
-                    steam_total += h.qty * price - (h.qty * st.steam if st.steam is not None else h.cost)
                 st.steam = price
-                if st.cash_active:
-                    continue
-                ratio = ratios[item_id]
-                new_price = round(price * ratio) if ratio else price
-            if h.qty:
-                value += h.qty * new_price - (h.qty * st.price if st.price is not None else h.cost)
-            st.price = new_price
+            st.price = st.effective(junction.get(item_id))
+            value += h.value_at(st.price) - old_v
+            steam_total += h.value_at(st.steam) - old_s
         out.append(SeriesPoint(d, value, invested, realized, steam_total))
         day += timedelta(days=1)
     return out
@@ -425,7 +550,7 @@ def item_daily(conn: sqlite3.Connection, item_id: int,
     Steama), c (wycena gotówkowa), e (1 = szacunek ze Steama, bo nie było jeszcze ceny Skinporta).
     Drugi element: skąd są dane (od kiedy historia, Skinport, jaki stosunek do szacunku).
     """
-    tls, _ = _timelines(conn, item_id)
+    tls = _timelines(conn, item_id)
     tl = tls.get(item_id, _Timeline())
     ratio = tl.ratio or fallback_ratio
     closes = {c["day"]: c for c in db.daily_closes(conn, item_id)}
@@ -450,7 +575,8 @@ def item_daily(conn: sqlite3.Connection, item_id: int,
     live = [r["d"] for r in out if r["m"] is not None or r["l"] is not None]
     meta = {
         "ratio": ratio,
-        "ratio_kind": "item" if tl.ratio else ("portfolio" if ratio else None),
+        "ratio_kind": "item" if tl.ratio else ("lots" if ratio else None),
+        "has_cash": bool(tl.cash),
         "cash_from": tl.cash[0][0] if tl.cash else None,
         "history_from": hist[0] if hist else None,
         "history_to": hist[-1] if hist else None,

@@ -145,10 +145,10 @@
     });
     var avg = raw.avg;
     var visible = points;
-    var withCash = points.some(function (p) { return p.c != null && !p.e; });
+    var withCash = points.some(function (p) { return p.c != null; });
 
     var series = withCash ? [
-      { name: "Wycena", label: "Skinport", color: "var(--series-1)", gradient: ["var(--series-1)", "var(--series-1-end)"],
+      { name: "Wycena", label: raw.mixed ? "Skinport" : "Wycena", color: "var(--series-1)", gradient: ["var(--series-1)", "var(--series-1-end)"],
         area: true, endDot: true },
       { name: "Mediana Steam", label: "Steam", color: "var(--series-2)" }
     ] : [
@@ -168,7 +168,7 @@
         var rows = [];
         var main = withCash ? p.c : p.m;
         if (avg && main != null) rows.push({ name: "Do Twojej ceny", text: f.signed(main - avg), cls: signClass(main - avg) });
-        if (withCash && p.e) rows.push({ name: "Wycena", text: "szacunek ze Steama" });
+        if (withCash && p.e && raw.mixed) rows.push({ name: "Wycena", text: "szacunek ze Steama" });
         if (withCash && p.l != null) rows.push({ name: "Najniższa Steam", text: f.money(p.l) });
         if (p.n != null) rows.push({ name: p.h ? "Sprzedaż Steam (dzień)" : "Sprzedaż Steam (24 h)", text: nf0.format(p.n) });
         if (p.h) rows.push({ name: "Źródło", text: "historia Steama" });
