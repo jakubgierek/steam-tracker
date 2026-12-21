@@ -277,3 +277,37 @@ class ImporterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AnalysisTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TempDB()
+        self.conn = self.tmp.connect()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_build(self):
+        from tracker import analysis
+        names = [f"Item {i}" for i in range(12)]
+        for i, n in enumerate(names):
+            item = db.ensure_item(self.conn, n)
+            db.add_transaction(self.conn, item, "buy", 1, 1000, f"2026-0{1 + i % 3}-15",
+                               market="csfloat" if i % 2 else "steam")
+            db.save_price(self.conn, item, "PLN", None, 500 + 200 * i, 5, when=datetime(2026, 12, 20, 10, tzinfo=UTC))
+        self.conn.commit()
+        items = portfolio.positions(self.conn)
+        series = [{"d": p.day, "v": p.value, "i": p.invested, "r": p.realized, "s": p.steam}
+                  for p in portfolio.daily_series(self.conn, today="2026-12-21")]
+        data = analysis.build(self.conn, items, series)
+        self.assertEqual(data["categories"][0]["label"], "Inne")  # bez katalogu
+        self.assertEqual(len(data["top"]), 11)  # 10 + „Pozostałe”
+        self.assertTrue(data["top"][-1]["label"].startswith("Pozostałe"))
+        self.assertAlmostEqual(sum(t["share"] for t in data["top"]), 1.0)
+        self.assertEqual([m["month"] for m in data["monthly"]][:3], ["2026-01", "2026-02", "2026-03"])
+        self.assertEqual(data["monthly"][0]["spent"], 4 * 1000)
+        self.assertEqual({m["label"] for m in data["markets"]}, {"CSFloat", "Steam"})
+        gains = [b["value"] for b in data["best_worst"]]
+        self.assertEqual(gains, sorted(gains, reverse=True))
+        self.assertEqual(len(data["daily"]), min(90, len(series) - 1))

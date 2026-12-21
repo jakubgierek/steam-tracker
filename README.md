@@ -12,6 +12,8 @@ Prywatny tracker inwestycji w przedmioty CS2 (i inne ze **Steam Community Market
 - **Worker**, który pobiera ceny bez przerwy, równym tempem przez całą dobę. Każdy przedmiot dostaje nową cenę najczęściej co 12 h. Gdy pobranie się nie uda, ponawia je po kilkudziesięciu sekundach, a gdy Steam zablokuje zapytania, robi przerwę.
 - **Każdy zakup zapisuje się osobno**, więc dokupienie tego samego przedmiotu po innej cenie liczy się poprawnie (średnia cena zakupu). Sprzedaż daje zysk zrealizowany.
 - **Podpowiadanie nazw** z katalogu wszystkich przedmiotów CS2 (ponad 46 tys., z obrazkami): wpisujesz „redline ft” albo „karambit doppler fn” i wybierasz z listy. Nazwy wpisane z inną wielkością liter poprawiają się same, a literówki są wyłapywane z podpowiedzią poprawnej nazwy.
+- **Strona „Analiza”** z wykresami: zysk/strata w czasie, zmiana dzienna, zakupy w miesiącach, podział portfela wg kategorii, największe pozycje, najlepsze i najgorsze pozycje, rynek zakupu (CSFloat/Steam).
+- **Legenda wykresów to przełączniki:** kliknięciem ukrywasz albo pokazujesz serie (np. tylko wartość wg Steama i wartość portfela, albo nic). Wybór jest pamiętany w przeglądarce.
 - **Strona przedmiotu** z wykresem ceny, listą transakcji (edycja, usuwanie), zmianą nazwy i przyciskiem „Pobierz cenę teraz”.
 - **Import i eksport CSV** w tym samym formacie: setki zakupów naraz z Excela, a eksport wczytasz z powrotem (np. do nowej bazy).
 - **Komendy terminala** do wszystkiego, co jest w panelu.
@@ -284,7 +286,7 @@ Mnożnik przedmiotu to średnia mnożników jego zakupów ważona liczbą sztuk 
 
 - **Domyślny rynek** (strona Status albo `python -m tracker market csfloat`) dotyczy zakupów bez zaznaczonego rynku, np. z importu. Kupujesz głównie na CSFloacie? Ustaw CSFloat i odznacz tylko zakupy ze Steama.
 - Na stronie przedmiotu, pod transakcjami, są przyciski **„Wszystkie zakupy tego przedmiotu: CSFloat / Steam”**. W tabeli pozycji przy każdym przedmiocie widać znaczek rynku (z mnożnikiem; ⏳ = zakup czeka na historię cen z dnia zakupu).
-- Cena Steama „z dnia zakupu” to średnia z tego dnia; bez niej — z najbliższego dnia do tygodnia wcześniej, a potem do 3 dni później.
+- Cena Steama „z dnia zakupu” to średnia z tego dnia; bez niej — z najbliższego dnia do tygodnia wcześniej, a potem do 3 dni później. Przy zakupie widać, z jakiej ceny wyszedł mnożnik („Steam wtedy: 2,85 zł”), a jeśli pamiętasz ją inaczej, wpisz ją w polu „Cena Steama w dniu zakupu” (dodawanie i edycja zakupu, kolumna `cena_steam` w CSV) — wtedy ma pierwszeństwo przed historią.
 - Zakup z CSFloata, dla którego nie ma jeszcze ceny Steama z dnia zakupu (historia się pobiera), dostaje **mnożnik zastępczy**: medianę Twoich pozostałych zakupów z CSFloata (gdy jest ich co najmniej 5) albo wartość ustawioną ręcznie (`python -m tracker ratio 0,75`, `ratio auto`). Bez tego liczony jest po cenie Steama, dopóki historia nie dojdzie.
 
 ### Ceny ze Skinporta
@@ -311,9 +313,9 @@ Nowy rynek Steama (od listopada 2026) ma metodę `market/actions?q=QueryPriceHis
 Panel → **Import** (wgraj plik albo wklej wiersze) albo `python -m tracker import zakupy.csv`. Jeden wiersz = jeden zakup lub sprzedaż, kolumny rozdzielone średnikiem (tak zapisuje polski Excel: „CSV UTF-8” albo „CSV rozdzielany średnikami”):
 
 ```
-nazwa;ilość;cena;data;typ;rynek
+nazwa;ilość;cena;data;typ;rynek;cena_steam
 AK-47 | Redline (Field-Tested);2;52,10;2026-11-03
-https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026;;csfloat
+https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026;;csfloat;5,90
 Dreams & Nightmares Case;10;7,50;2026-12-01;sprzedaż
 Kilowatt Case;;;;;obserwowany
 ```
@@ -322,7 +324,8 @@ Kilowatt Case;;;;;obserwowany
 - **ilość** i **cena** za sztukę: razem albo wcale (sama nazwa = tylko obserwowanie ceny);
 - **data**: `RRRR-MM-DD` albo `DD.MM.RRRR`; pusta = dzisiaj;
 - **typ**: pusty / `kupno` albo `sprzedaż`;
-- **rynek**: przy kupnie `steam` albo `csfloat` (pusty = domyślny rynek ustawiony w panelu); `obserwowany` = tylko obserwowanie ceny, bez ilości i ceny (to samo co sama nazwa). Nagłówek jest opcjonalny.
+- **rynek**: przy kupnie `steam` albo `csfloat` (pusty = domyślny rynek ustawiony w panelu); `obserwowany` = tylko obserwowanie ceny, bez ilości i ceny (to samo co sama nazwa);
+- **cena_steam** (opcjonalnie): cena Steama w dniu zakupu, do mnożnika zakupu z CSFloata; pusta = z historii Steama. Nagłówek jest opcjonalny.
 
 Najpierw widzisz podgląd. Przy jakimkolwiek błędzie nic nie jest zapisywane, a panel pokazuje numery wierszy do poprawienia.
 

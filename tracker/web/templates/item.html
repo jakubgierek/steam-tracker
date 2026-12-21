@@ -127,8 +127,9 @@
             <td class="num">{{ t.unit_price | zl }}{% if t.quantity > 1 %}<div class="muted small">razem {{ (t.unit_price * t.quantity) | zl }}</div>{% endif %}</td>
             {% set lot = lots.get(t.id) %}
             {% set dflt = '' if t.market else ' · rynek domyślny (zmień w edycji)' %}
-            <td class="nowrap m-hide">{% if not lot %}<span class="muted">—</span>
-              {% elif lot.market == 'csfloat' %}<span class="badge badge-csfloat" title="{% if lot.own %}Twoja cena {{ lot.paid | zl }} / cena Steama tego dnia {{ lot.steam_then | zl }}{% else %}brak ceny Steama z dnia zakupu — mnożnik zastępczy{% endif %}{{ dflt }}">CSFloat {% if lot.ratio %}{{ lot.ratio | num(2) }}{% else %}?{% endif %}</span>
+            <td class="m-hide">{% if not lot %}<span class="muted">—</span>
+              {% elif lot.market == 'csfloat' %}<span class="badge badge-csfloat nowrap" title="mnożnik = Twoja cena / cena Steama w dniu zakupu{{ dflt }}">CSFloat {% if lot.ratio %}{{ lot.ratio | num(2) }}{% else %}?{% endif %}</span>
+                <div class="muted small lot-ref">{% if lot.own %}Steam wtedy: {{ lot.steam_then | zl }}{% if lot.steam_manual %} (ręcznie){% endif %}{% elif lot.ratio %}⏳ brak ceny Steama — zastępczy{% else %}⏳ czeka na historię{% endif %}</div>
               {% else %}<span class="badge" title="wycena po cenie Steama{{ dflt }}">Steam</span>{% endif %}</td>
             <td class="row-actions">
               <a href="/tx/{{ t.id }}/edit">edytuj</a>
@@ -170,6 +171,7 @@
       </div>
       {% set csf = (form.csfloat if form.posted else (form.csfloat if form.csfloat is defined else default_market == 'csfloat')) %}
       <label class="check"><input type="checkbox" name="csfloat" value="1" {% if csf %}checked{% endif %}> Kupione na CSFloacie (przy kupnie)</label>
+      <label>Cena Steama w dniu zakupu (opcjonalnie)<input name="steam_ref" inputmode="decimal" value="{{ form.steam_ref or '' }}" placeholder="pusto = z historii Steama" autocomplete="off"></label>
       <p class="muted small">Przy sprzedaży wpisz kwotę, którą dostałeś za sztukę (po prowizji rynku).</p>
       <button class="btn" type="submit">Zapisz</button>
     </form>

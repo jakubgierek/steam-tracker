@@ -22,6 +22,8 @@
       <label>Notatka<input name="note" value="{{ form.note }}" maxlength="200" autocomplete="off"></label>
     </div>
     <label class="check"><input type="checkbox" name="csfloat" value="1" {% if form.csfloat %}checked{% endif %}> Kupione na CSFloacie (nie na Steamie)</label>
+    <label>Cena Steama w dniu zakupu (opcjonalnie)<input name="steam_ref" inputmode="decimal" value="{{ form.steam_ref or '' }}" placeholder="pusto = z historii Steama" autocomplete="off"></label>
+    <p class="muted small">Zakup z CSFloata jest wyceniany ceną Steama × (Twoja cena / cena Steama w dniu zakupu). Wpisz cenę Steama z tamtego dnia, jeśli pamiętasz ją lepiej niż historia Steama.</p>
     <div class="form-actions">
       <button class="btn" type="submit">Zapisz</button>
       <a class="btn btn-ghost" href="/item/{{ item.id }}">Anuluj</a>

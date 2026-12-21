@@ -21,6 +21,7 @@
     <nav>
       <a href="/" {% if request.url.path == '/' %}aria-current="page"{% endif %}>Portfel</a>
       <a href="/add" {% if request.url.path == '/add' %}aria-current="page"{% endif %}>Dodaj</a>
+      <a href="/analysis" {% if request.url.path == '/analysis' %}aria-current="page"{% endif %}>Analiza</a>
       <a href="/import" {% if request.url.path == '/import' %}aria-current="page"{% endif %}>Import</a>
       <a href="/status" {% if request.url.path == '/status' %}aria-current="page"{% endif %}>Status</a>
     </nav>

@@ -70,6 +70,7 @@ class Lot:
     steam_then: int | None  # cena Steama z dnia zakupu (albo kilku dni przed)
     own: float | None  # cena zakupu / cena Steama wtedy (tylko CSFloat)
     ratio: float | None = None  # mnożnik użyty w wycenie (z zastępczym, gdy brak własnego)
+    steam_manual: bool = False  # cena Steama z dnia zakupu wpisana ręcznie
 
 
 @dataclass
@@ -105,7 +106,7 @@ def lots(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[list[Lot
     # cena Steama z dnia zakupu: średnia z najbliższego dnia z ceną — najpierw do tygodnia wstecz,
     # potem do 3 dni po zakupie
     rows = conn.execute(
-        "SELECT t.id, t.item_id, t.date, t.quantity, t.unit_price, COALESCE(t.market, ?) AS market, "
+        "SELECT t.id, t.item_id, t.date, t.quantity, t.unit_price, COALESCE(t.market, ?) AS market, t.steam_ref, "
         "COALESCE("
         " (SELECT AVG(COALESCE(p.median, p.lowest)) FROM prices p WHERE p.item_id = t.item_id AND p.day = "
         "   (SELECT MAX(q.day) FROM prices q WHERE q.item_id = t.item_id AND q.day <= t.date "
@@ -119,17 +120,15 @@ def lots(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[list[Lot
     ).fetchall()
     out = []
     for r in rows:
+        manual = r["steam_ref"] is not None
+        steam = r["steam_ref"] if manual else (round(r["steam"]) if r["steam"] is not None else None)
         own = None
-        if r["market"] == "csfloat" and r["unit_price"] > 0 and r["steam"]:
-            own = _ratio(r["unit_price"], r["steam"])
+        if r["market"] == "csfloat" and r["unit_price"] > 0 and steam:
+            own = _ratio(r["unit_price"], steam)
             if own is not None:
                 own = min(own, 1.0)  # drożej niż na Steamie: wycena nie wyżej niż cena Steama
-        steam = round(r["steam"]) if r["steam"] is not None else None
-        if own is not None:
-            own = _ratio(r["unit_price"], steam)
-            own = min(own, 1.0) if own is not None else None
         out.append(Lot(r["id"], r["item_id"], r["date"], r["quantity"], r["unit_price"], r["market"],
-                       steam, own))
+                       steam, own, steam_manual=manual))
     csf = [lot for lot in out if lot.market == "csfloat"]
     info.csfloat_total = len(csf)
     info.steam_total = len(out) - len(csf)

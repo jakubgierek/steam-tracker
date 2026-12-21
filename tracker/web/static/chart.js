@@ -1,5 +1,6 @@
-/* Prosty wykres liniowy w SVG: oś czasu, siatka, celownik z podpowiedzią, obsługa klawiatury.
-   Bez zewnętrznych bibliotek. Nazwy i wartości wstawiane przez textContent. */
+/* Wykresy w SVG/HTML bez zewnętrznych bibliotek: liniowy (oś czasu, celownik z podpowiedzią,
+   klawiatura, ukrywanie serii z legendy), słupkowy pionowy i poziome paski.
+   Nazwy i wartości wstawiane przez textContent. */
 (function () {
   "use strict";
 
@@ -128,7 +129,12 @@
       if (!W || !n) return;
 
       var vals = [];
-      data.ys.forEach(function (ys) { ys.forEach(function (v) { if (v != null) vals.push(v); }); });
+      data.ys.forEach(function (ys, si) {
+        if (cfg.series[si] && cfg.series[si].hidden) return;
+        ys.forEach(function (v) { if (v != null) vals.push(v); });
+      });
+      if (cfg.zeroLine) vals.push(0);
+      if (!vals.length) vals = [0];
       var ys = yScale(Math.min.apply(null, vals), Math.max.apply(null, vals), Math.max(3, Math.round(H / 65)));
       var labels = ys.ticks.map(function (v) { return cfg.fmtTick(v, ys.step); });
       var labelW = Math.max.apply(null, labels.map(function (s) { return s.length; })) * 6.4;
@@ -163,17 +169,19 @@
           var a = svg("linearGradient", { id: uid + "-a" + si, gradientUnits: "userSpaceOnUse",
             x1: 0, x2: 0, y1: m.t, y2: m.t + ih }, defs);
           var c0 = s.gradient ? s.gradient[0] : s.color;
-          stop(a, 0, c0, 0.30);
-          stop(a, 0.65, c0, 0.06);
+          stop(a, 0, c0, 0.36);
+          stop(a, 0.65, c0, 0.08);
           stop(a, 1, c0, 0);
         }
       });
 
       var grid = svg("g", { "class": "grid" }, root_svg);
       var axis = svg("g", { "class": "axis" }, root_svg);
+      var allHidden = cfg.series.every(function (s) { return s.hidden; });
       ys.ticks.forEach(function (v, i) {
         var y = Math.round(sy(v)) + 0.5;
-        svg("line", { x1: m.l, x2: m.l + iw, y1: y, y2: y }, grid);
+        svg("line", { x1: m.l, x2: m.l + iw, y1: y, y2: y, "class": cfg.zeroLine && v === 0 ? "zero" : "" }, grid);
+        if (allHidden) return;
         var t = svg("text", { x: m.l - 8, y: y + 4, "text-anchor": "end" }, axis);
         t.textContent = labels[i];
       });
@@ -188,6 +196,7 @@
       var seriesG = svg("g", { "class": "series" }, root_svg);
       var ends = [];
       cfg.series.forEach(function (s, si) {
+        if (s.hidden) return;
         var values = data.ys[si];
         var d = "", area = "", open = false, firstX = null, lastX = null, lastV = null;
         for (var i = 0; i < n; i++) {
@@ -230,6 +239,11 @@
         }
         if (lastV != null) ends.push({ y: sy(lastV), text: s.label || s.name, muted: !!s.dash });
       });
+
+      if (allHidden) {
+        var msg = svg("text", { "class": "empty-note", x: m.l + iw / 2, y: m.t + ih / 2, "text-anchor": "middle" }, root_svg);
+        msg.textContent = "Wszystkie serie są ukryte — włącz je w legendzie nad wykresem";
+      }
 
       if (wide && ends.length) {
         ends.sort(function (a, b) { return a.y - b.y; });
@@ -287,7 +301,7 @@
       cfg.series.forEach(function (s, si) {
         var v = data.ys[si][i];
         var dot = state.dots[si];
-        if (v == null) { dot.setAttribute("visibility", "hidden"); return; }
+        if (v == null || s.hidden) { dot.setAttribute("visibility", "hidden"); return; }
         dot.setAttribute("visibility", "visible");
         dot.setAttribute("cx", x);
         dot.setAttribute("cy", state.sy(v));
@@ -297,7 +311,7 @@
       html("div", "tt-title", tooltip, cfg.title(data.x[i]));
       cfg.series.forEach(function (s, si) {
         var v = data.ys[si][i];
-        if (v == null) return;
+        if (v == null || s.hidden) return;
         var row = html("div", "tt-row", tooltip);
         var name = html("span", "tt-name", row);
         var key = html("i", "tt-key" + (s.dash ? " dashed" : ""), name);
@@ -333,9 +347,209 @@
     }
 
     return {
-      update: function (next) { data = next; active = -1; render(); }
+      update: function (next) { data = next; active = -1; render(); },
+      setHidden: function (si, hidden) {
+        if (si >= 0) cfg.series[si].hidden = hidden;
+        active = -1;
+        render();
+      },
+      series: cfg.series
     };
   }
 
-  window.StChart = { line: line, MONTHS: MONTHS };
+  // ---------- legenda z przełącznikami serii ----------
+
+  function readHidden(key) {
+    try { return JSON.parse(window.localStorage.getItem(key) || "[]"); } catch (e) { return []; }
+  }
+
+  function writeHidden(key, names) {
+    try { window.localStorage.setItem(key, JSON.stringify(names)); } catch (e) { /* bez pamięci: trudno */ }
+  }
+
+  /**
+   * Zamienia element legendy na przyciski włącz/wyłącz serię. Wybór jest pamiętany w przeglądarce
+   * (osobno dla każdego wykresu). Można ukryć wszystkie — wykres pokazuje wtedy podpowiedź.
+   * items: [{ name, cls (klasa znacznika: key-value/key-lowest/key-invested…) }] w kolejności serii.
+   */
+  function legend(el, chart, items, key) {
+    if (!el) return;
+    var hidden = readHidden(key);
+    el.textContent = "";
+    el.removeAttribute("aria-hidden");
+    el.setAttribute("role", "group");
+    el.setAttribute("aria-label", "Pokaż lub ukryj serie");
+    var buttons = items.map(function (it, si) {
+      var b = html("button", "legend-item", el);
+      b.type = "button";
+      html("i", "key " + it.cls, b);
+      b.appendChild(document.createTextNode(it.name));
+      var off = hidden.indexOf(it.name) >= 0;
+      b.setAttribute("aria-pressed", String(!off));
+      chart.series[si].hidden = off;
+      b.addEventListener("click", function () {
+        var nowOff = b.getAttribute("aria-pressed") === "true";
+        b.setAttribute("aria-pressed", String(!nowOff));
+        chart.setHidden(si, nowOff);
+        writeHidden(key, items.filter(function (_, k) {
+          return buttons[k].getAttribute("aria-pressed") !== "true";
+        }).map(function (x) { return x.name; }));
+      });
+      return b;
+    });
+    chart.setHidden(-1);
+  }
+
+  // ---------- słupki pionowe (miesiące, dni) ----------
+
+  /**
+   * cfg: { labels: [...], values: [...], fmtTick, fmtValue, title(i), extra(i) -> rows, signed (kolor wg znaku),
+   *        color: 'var(--series-1)', tickEvery (co który podpis osi) }
+   */
+  function columns(root, cfg) {
+    var tooltip = html("div", "tooltip", null);
+    tooltip.setAttribute("aria-hidden", "true");
+
+    function render() {
+      root.textContent = "";
+      root.appendChild(tooltip);
+      var W = root.clientWidth;
+      var H = root.clientHeight || 220;
+      var n = cfg.values.length;
+      if (!W || !n) return;
+      var vals = cfg.values.concat([0]);
+      var ys = yScale(Math.min.apply(null, vals), Math.max.apply(null, vals), Math.max(3, Math.round(H / 60)));
+      if (Math.min.apply(null, cfg.values) >= 0) ys = yScale(0, Math.max.apply(null, vals), Math.max(3, Math.round(H / 60)));
+      var labels = ys.ticks.map(function (v) { return cfg.fmtTick(v, ys.step); });
+      var labelW = Math.max.apply(null, labels.map(function (s) { return s.length; })) * 6.4;
+      var m = { t: 10, r: 8, b: 26, l: Math.ceil(labelW) + 14 };
+      var iw = Math.max(W - m.l - m.r, 10), ih = Math.max(H - m.t - m.b, 10);
+      var sy = function (v) { return m.t + ih - ((v - ys.lo) / (ys.hi - ys.lo)) * ih; };
+      var band = iw / n;
+      var gap = Math.min(2 + band * 0.25, 10);
+      var bw = Math.min(Math.max(band - gap, 1), 56);  // przy kilku słupkach nie robią się bloki
+      gap = band - bw;
+
+      var root_svg = svg("svg", { viewBox: "0 0 " + W + " " + H, tabindex: "0", focusable: "true" });
+      root.insertBefore(root_svg, tooltip);
+      var grid = svg("g", { "class": "grid" }, root_svg);
+      var axis = svg("g", { "class": "axis" }, root_svg);
+      ys.ticks.forEach(function (v, i) {
+        var y = Math.round(sy(v)) + 0.5;
+        svg("line", { x1: m.l, x2: m.l + iw, y1: y, y2: y, "class": v === 0 ? "zero" : "" }, grid);
+        var t = svg("text", { x: m.l - 8, y: y + 4, "text-anchor": "end" }, axis);
+        t.textContent = labels[i];
+      });
+      var every = cfg.tickEvery || Math.max(1, Math.ceil(n / Math.max(2, Math.floor(iw / 64))));
+      for (var i = 0; i < n; i += every) {
+        var lx = m.l + band * i + band / 2;
+        var lt = svg("text", { x: lx, y: m.t + ih + 18, "text-anchor": "middle" }, axis);
+        lt.textContent = cfg.labels[i];
+      }
+      var barsG = svg("g", { "class": "bars" }, root_svg);
+      var y0 = sy(0);
+      var rects = cfg.values.map(function (v, k) {
+        var x = m.l + band * k + gap / 2;
+        var y = sy(v);
+        var h = Math.abs(y - y0);
+        var r = Math.min(4, bw / 2, h);
+        var top = Math.min(y, y0), bottom = Math.max(y, y0);
+        // zaokrąglony tylko koniec słupka (od strony wartości), podstawa płaska przy zerze
+        var d = v >= 0
+          ? "M" + x + "," + bottom + "V" + (top + r) + "Q" + x + "," + top + " " + (x + r) + "," + top +
+            "H" + (x + bw - r) + "Q" + (x + bw) + "," + top + " " + (x + bw) + "," + (top + r) + "V" + bottom + "Z"
+          : "M" + x + "," + top + "V" + (bottom - r) + "Q" + x + "," + bottom + " " + (x + r) + "," + bottom +
+            "H" + (x + bw - r) + "Q" + (x + bw) + "," + bottom + " " + (x + bw) + "," + (bottom - r) + "V" + top + "Z";
+        var path = svg("path", { d: d, "class": "bar" }, barsG);
+        path.style.fill = cfg.signed ? (v >= 0 ? "var(--pos)" : "var(--neg)") : (cfg.color || "var(--series-1)");
+        return path;
+      });
+      var hit = svg("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent" }, root_svg);
+      var active = -1;
+
+      function show(k) {
+        if (k < 0 || k >= n) return;
+        active = k;
+        rects.forEach(function (r, j) { r.classList.toggle("dim", j !== k); });
+        tooltip.textContent = "";
+        html("div", "tt-title", tooltip, cfg.title ? cfg.title(k) : cfg.labels[k]);
+        var row = html("div", "tt-row", tooltip);
+        html("span", "tt-name", row, cfg.name || "Wartość");
+        html("strong", cfg.signed ? (cfg.values[k] >= 0 ? "pos" : "neg") : "", row, cfg.fmtValue(cfg.values[k]));
+        (cfg.extra ? cfg.extra(k) : []).forEach(function (e) {
+          var r2 = html("div", "tt-row", tooltip);
+          html("span", "tt-name", r2, e.name);
+          html("strong", e.cls || "", r2, e.text);
+        });
+        tooltip.classList.add("is-visible");
+        var x = m.l + band * k + band / 2;
+        var tw = tooltip.offsetWidth;
+        var left = x + 12;
+        if (left + tw > W) left = x - 12 - tw;
+        tooltip.style.transform = "translate(" + Math.max(0, left) + "px, " + (m.t + 4) + "px)";
+      }
+      function hide() {
+        active = -1;
+        rects.forEach(function (r) { r.classList.remove("dim"); });
+        tooltip.classList.remove("is-visible");
+      }
+      function fromEvent(ev) {
+        var rect = root_svg.getBoundingClientRect();
+        var x = ((ev.clientX - rect.left) / rect.width) * W;
+        show(Math.min(n - 1, Math.max(0, Math.floor((x - m.l) / band))));
+      }
+      hit.addEventListener("pointermove", fromEvent);
+      hit.addEventListener("pointerdown", fromEvent);
+      hit.addEventListener("pointerleave", hide);
+      root_svg.addEventListener("focus", function () { show(n - 1); });
+      root_svg.addEventListener("blur", hide);
+      root_svg.addEventListener("keydown", function (ev) {
+        var k = active < 0 ? n - 1 : active;
+        if (ev.key === "ArrowLeft") k = Math.max(0, k - 1);
+        else if (ev.key === "ArrowRight") k = Math.min(n - 1, k + 1);
+        else if (ev.key === "Escape") { hide(); return; }
+        else return;
+        ev.preventDefault();
+        show(k);
+      });
+    }
+
+    var lastW = 0;
+    if (window.ResizeObserver) {
+      new ResizeObserver(function () {
+        if (root.clientWidth !== lastW) { lastW = root.clientWidth; render(); }
+      }).observe(root);
+    } else {
+      window.addEventListener("resize", render);
+    }
+    return { update: function (next) { for (var k in next) cfg[k] = next[k]; render(); } };
+  }
+
+  // ---------- poziome paski (podział, ranking) ----------
+
+  /**
+   * rows: [{ label, value, text (wartość do pokazania), sub (np. %), href, title }]
+   * cfg: { signed: true = paski od środka w lewo/prawo wg znaku }
+   */
+  function hbars(root, rows, cfg) {
+    cfg = cfg || {};
+    root.textContent = "";
+    var list = html("ol", "hbars" + (cfg.signed ? " signed" : ""), root);
+    var max = Math.max.apply(null, rows.map(function (r) { return Math.abs(r.value); }).concat([1]));
+    rows.forEach(function (r) {
+      var li = html("li", "hbar", list);
+      if (r.title) li.title = r.title;
+      var label = html(r.href ? "a" : "span", "hbar-label", li, r.label);
+      if (r.href) label.href = r.href;
+      var track = html("span", "hbar-track", li);
+      var bar = html("span", "hbar-fill" + (cfg.signed ? (r.value >= 0 ? " pos" : " neg") : ""), track);
+      var pct = Math.max(Math.abs(r.value) / max * (cfg.signed ? 50 : 100), r.value ? 0.8 : 0);
+      bar.style.width = pct + "%";
+      if (cfg.signed) bar.style[r.value >= 0 ? "left" : "right"] = "50%";
+      var val = html("span", "hbar-value" + (cfg.signed ? (r.value >= 0 ? " pos" : " neg") : ""), li, r.text);
+      if (r.sub) html("span", "hbar-sub", val, r.sub);
+    });
+  }
+
+  window.StChart = { line: line, columns: columns, hbars: hbars, legend: legend, MONTHS: MONTHS };
 })();

@@ -129,8 +129,12 @@
         });
       }
     }
+    var legendItems = [{ name: withSteam ? "Wartość (gotówka)" : "Wartość", cls: "key-value" }];
+    if (withSteam) legendItems.push({ name: "Wartość wg Steama", cls: "key-lowest" });
+    legendItems.push({ name: "Zainwestowano", cls: "key-invested" });
     rangeButtons(el.closest(".card"), apply);
     apply(0);
+    StChart.legend(el.closest(".card").querySelector(".legend"), chart, legendItems, "st-legend-portfolio");
   }
 
   // ---------- przedmiot ----------
@@ -197,8 +201,14 @@
         });
       }
     }
+    var legendItems = withCash
+      ? [{ name: raw.mixed ? "Wycena (Skinport)" : "Wycena gotówkowa", cls: "key-value" },
+         { name: "Mediana na Steamie", cls: "key-lowest" }]
+      : [{ name: "Mediana transakcji", cls: "key-value" }, { name: "Najniższa oferta", cls: "key-lowest" }];
+    if (avg) legendItems.push({ name: "Twoja śr. cena zakupu", cls: "key-invested" });
     rangeButtons(el.closest(".card"), apply);
     apply(0);
+    StChart.legend(el.closest(".card").querySelector(".legend"), chart, legendItems, "st-legend-item");
   }
 
   // ---------- tabela pozycji ----------
@@ -410,5 +420,108 @@
     if (msg && !window.confirm(msg)) ev.preventDefault();
   });
 
-  window.StPanel = { portfolio: portfolio, itemChart: itemChart, positionsTable: positionsTable };
+  // ---------- analiza ----------
+
+  function pctText(x) {
+    if (x == null) return "";
+    return nf1.format(x * 100) + "%";
+  }
+
+  function signedPct(x) {
+    if (x == null) return "";
+    return (x > 0 ? "+" : x < 0 ? "−" : "") + nf1.format(Math.abs(x) * 100) + "%";
+  }
+
+  function analysis(opts) {
+    var raw = readJSON("analysis-data");
+    if (!raw) return;
+    var f = formats(opts.symbol);
+
+    // zysk/strata w czasie
+    var el = document.getElementById("pl-chart");
+    if (el && raw.pl.length) {
+      var points = raw.pl.map(function (p) { return { t: dayMs(p.d), pl: p.pl, pls: p.pls }; });
+      var visible = points;
+      var series = [{ name: "Zysk/strata", color: "var(--series-1)", gradient: ["var(--series-1)", "var(--series-1-end)"],
+                      endDot: true }];
+      if (opts.steam) series.push({ name: "Wg Steama", label: "Steam", color: "var(--series-2)" });
+      var chart = StChart.line(el, {
+        series: series, endLabels: true, zeroLine: true, fmtTick: f.tick, fmtValue: f.signed,
+        title: function (t) { return dateLong(t); }
+      });
+      var apply = function (days) {
+        visible = sliceByDays(points, days);
+        var ys = [visible.map(function (p) { return p.pl; })];
+        if (opts.steam) ys.push(visible.map(function (p) { return p.pls; }));
+        chart.update({ x: visible.map(function (p) { return p.t; }), ys: ys });
+      };
+      rangeButtons(el.closest(".card"), apply);
+      apply(0);
+      var items = [{ name: opts.steam ? "Zysk/strata (gotówka)" : "Zysk/strata", cls: "key-value" }];
+      if (opts.steam) items.push({ name: "Zysk/strata wg Steama", cls: "key-lowest" });
+      StChart.legend(el.closest(".card").querySelector(".legend"), chart, items, "st-legend-pl");
+    }
+
+    // zmiana dzienna
+    var dEl = document.getElementById("daily-chart");
+    if (dEl && raw.daily.length) {
+      StChart.columns(dEl, {
+        labels: raw.daily.map(function (p) { var d = new Date(dayMs(p.d)); return d.getDate() + " " + MONTHS[d.getMonth()]; }),
+        values: raw.daily.map(function (p) { return p.v; }),
+        signed: true, name: "Zmiana", fmtTick: f.tick, fmtValue: f.signed,
+        title: function (k) { return dateLong(dayMs(raw.daily[k].d)); },
+        extra: function (k) { return [{ name: "Wartość portfela", text: f.money(raw.daily[k].value) }]; }
+      });
+    } else if (dEl) {
+      dEl.outerHTML = '<p class="empty">Za mało dni z cenami.</p>';
+    }
+
+    // zakupy w miesiącach
+    var mEl = document.getElementById("monthly-chart");
+    if (mEl && raw.monthly.length) {
+      StChart.columns(mEl, {
+        labels: raw.monthly.map(function (m) {
+          var p = m.month.split("-");
+          return MONTHS[+p[1] - 1] + (p[1] === "01" || raw.monthly.length <= 12 ? " " + p[0].slice(2) : "");
+        }),
+        values: raw.monthly.map(function (m) { return m.spent; }),
+        name: "Zakupy", color: "var(--series-1)", fmtTick: f.tick, fmtValue: f.money,
+        title: function (k) {
+          var p = raw.monthly[k].month.split("-");
+          return MONTHS[+p[1] - 1] + " " + p[0];
+        },
+        extra: function (k) {
+          var m = raw.monthly[k];
+          var rows = [{ name: "Transakcje kupna", text: nf0.format(m.buys) }];
+          if (m.received) rows.push({ name: "Sprzedaże", text: f.money(m.received) });
+          return rows;
+        }
+      });
+    } else if (mEl) {
+      mEl.outerHTML = '<p class="empty">Brak zakupów.</p>';
+    }
+
+    function bars(id, rows, cfg) {
+      var box = document.getElementById(id);
+      if (!box) return;
+      if (!rows.length) { box.innerHTML = '<p class="empty">Brak danych.</p>'; return; }
+      StChart.hbars(box, rows, cfg);
+    }
+    bars("cat-bars", raw.categories.map(function (c) {
+      return { label: c.label, value: c.value, text: f.money(c.value), sub: pctText(c.share),
+               title: c.count + " poz. · zysk/strata " + f.signed(c.pl) };
+    }));
+    bars("top-bars", raw.top.map(function (t) {
+      return { label: t.label, value: t.value, text: f.money(t.value), sub: pctText(t.share),
+               href: t.id ? "/item/" + t.id : null, title: t.qty + " szt. · zysk/strata " + f.signed(t.pl) };
+    }));
+    bars("bw-bars", raw.best_worst.map(function (b) {
+      return { label: b.label, value: b.value, text: f.signed(b.value), sub: signedPct(b.pct), href: "/item/" + b.id };
+    }), { signed: true });
+    bars("mk-bars", raw.markets.map(function (m) {
+      return { label: m.label, value: m.value, text: f.money(m.value), sub: pctText(m.share) };
+    }));
+  }
+
+  window.StPanel = { portfolio: portfolio, itemChart: itemChart, positionsTable: positionsTable, analysis: analysis };
 })();

@@ -339,6 +339,39 @@ class MarketTests(unittest.TestCase):
         self.assertEqual({t.market for t in db.list_transactions(self.conn, a)}, {"csfloat"})
         self.assertAlmostEqual(portfolio.position(self.conn, a).ratio, 0.85)
 
+    def test_manual_steam_price_from_purchase_day(self):
+        a = self.item("Sticker | X", now=165)
+        self.steam(a, "2025-06-01", 372)  # historia mówi 3,72 zł
+        tx = db.add_transaction(self.conn, a, "buy", 500, 197, "2025-06-01", market="csfloat")
+        self.assertAlmostEqual(portfolio.position(self.conn, a).ratio, 197 / 372)
+        self.conn.close()
+        client = TestClient(create_app(self.tmp.path, WorkerConfig()))
+        r = client.get(f"/item/{a}")
+        self.assertIn("Steam wtedy: 3,72 zł", r.text)
+        r = client.post(f"/tx/{tx}/edit", data={"kind": "buy", "quantity": "500", "price": "1,97",
+                                                 "date": "2025-06-01", "note": "", "csfloat": "1",
+                                                 "steam_ref": "2,85"}, follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        r = client.get(f"/item/{a}")
+        self.assertIn("Steam wtedy: 2,85 zł (ręcznie)", r.text)
+        self.assertIn("CSFloat 0,69", r.text)
+        self.assertIn('value="2,85"', client.get(f"/tx/{tx}/edit").text)
+        r = client.post(f"/tx/{tx}/edit", data={"kind": "buy", "quantity": "500", "price": "1,97",
+                                                 "date": "2025-06-01", "note": "", "csfloat": "1", "steam_ref": "abc"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("cena Steama w dniu zakupu", r.text)
+        self.conn = self.tmp.connect()
+        p = portfolio.position(self.conn, a)
+        self.assertAlmostEqual(p.ratio, 197 / 285)
+        self.assertEqual(p.price, round(165 * 197 / 285))
+        from tracker import importer
+        text = importer.export_csv(self.conn)
+        self.assertIn("Sticker | X;500;1,97;2025-06-01;kupno;csfloat;2,85", text)
+        rows, errors = importer.parse_csv("Sticker | Y;1;1,00;2025-06-01;;csfloat;1,50\nSticker | Z;1;1,00;2025-06-01;;;x",
+                                          "2026-12-21")
+        self.assertEqual(rows[0].steam_ref, 150)
+        self.assertIn("cena Steama w dniu zakupu", errors[0])
+
     def test_daily_price_is_the_average_of_the_day(self):
         a = self.item("A")
         db.save_price(self.conn, a, "PLN", None, 100, 1, when=datetime(2026, 12, 15, 8, tzinfo=UTC))

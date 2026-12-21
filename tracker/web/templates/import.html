@@ -48,9 +48,9 @@
   </div>
   {% endif %}
   <p>Jeden wiersz = jeden zakup (albo sprzedaż). Kolumny oddzielone średnikiem — tak zapisuje polski Excel („CSV UTF-8” albo „CSV rozdzielany średnikami”):</p>
-  <pre class="code">nazwa;ilość;cena;data;typ;rynek
+  <pre class="code">nazwa;ilość;cena;data;typ;rynek;cena_steam
 AK-47 | Redline (Field-Tested);2;52,10;2026-11-03
-https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026;;csfloat
+https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026;;csfloat;5,90
 Dreams &amp; Nightmares Case;10;7,50;2026-12-01;sprzedaż
 Kilowatt Case;;;;;obserwowany</pre>
   <ul class="muted small">
@@ -58,7 +58,8 @@ Kilowatt Case;;;;;obserwowany</pre>
     <li><strong>ilość</strong> i <strong>cena</strong> za sztukę — razem albo wcale; sama nazwa = tylko obserwowanie ceny,</li>
     <li><strong>data</strong> — RRRR-MM-DD albo DD.MM.RRRR; pusta = dzisiaj,</li>
     <li><strong>typ</strong> — pusty/kupno albo sprzedaż,</li>
-    <li><strong>rynek</strong> — przy kupnie: steam albo csfloat; pusty = domyślny rynek ({{ 'CSFloat' if default_market == 'csfloat' else 'Steam' }}, zmiana na stronie <a href="/status#wycena">Status</a>); <strong>obserwowany</strong> = tylko obserwowanie ceny (bez ilości i ceny). Nagłówek jest opcjonalny.</li>
+    <li><strong>rynek</strong> — przy kupnie: steam albo csfloat; pusty = domyślny rynek ({{ 'CSFloat' if default_market == 'csfloat' else 'Steam' }}, zmiana na stronie <a href="/status#wycena">Status</a>); <strong>obserwowany</strong> = tylko obserwowanie ceny (bez ilości i ceny),</li>
+    <li><strong>cena_steam</strong> — opcjonalnie: cena Steama w dniu zakupu, do mnożnika zakupu z CSFloata; pusta = z historii Steama. Nagłówek jest opcjonalny.</li>
   </ul>
   <form method="post" action="/import" enctype="multipart/form-data" class="form">
     <label>Plik CSV<input type="file" name="file" accept=".csv,.txt,text/csv"></label>

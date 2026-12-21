@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .. import __version__, catalog, db, history, importer, portfolio, skinport
+from .. import __version__, analysis, catalog, db, history, importer, portfolio, skinport
 from ..money import _SYMBOLS, format_money
 from ..worker import WorkerConfig, status as worker_status
 
@@ -228,6 +228,19 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             "ratio_kind": items[0].ratio_kind if items else None,
         })
 
+    @app.get("/analysis", response_class=HTMLResponse)
+    def analysis_page(request: Request):
+        conn = connect()
+        try:
+            items = portfolio.positions(conn)
+            summary = portfolio.summarize(items)
+            points = series(conn, summary)
+            data = analysis.build(conn, items, points)
+        finally:
+            conn.close()
+        return render(request, "analysis.html", {"summary": summary, "data": data,
+                                                 "steam": summary.cash_priced + summary.cash_estimated > 0})
+
     @app.get("/item/{item_id}", response_class=HTMLResponse)
     def item_page(request: Request, item_id: int):
         return item_view(request, item_id)
@@ -284,15 +297,17 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
 
     @app.post("/item/{item_id}/tx")
     def add_tx(request: Request, item_id: int, kind: str = Form("buy"), quantity: str = Form(""),
-               price: str = Form(""), date: str = Form(""), note: str = Form(""), csfloat: str = Form("")):
+               price: str = Form(""), date: str = Form(""), note: str = Form(""), csfloat: str = Form(""),
+               steam_ref: str = Form("")):
         form = {"kind": kind, "quantity": quantity, "price": price, "date": date, "note": note, "csfloat": csfloat,
-                "posted": 1}
+                "steam_ref": steam_ref, "posted": 1}
         conn = connect()
         try:
             if db.get_item(conn, item_id) is None:
                 return render(request, "not_found.html", {}, status_code=404)
             try:
                 tx = _parse_tx(kind, quantity, price, date, tz)
+                ref = _parse_ref(steam_ref)
                 existing = [(t.date, t.kind, t.quantity, t.id) for t in db.list_transactions(conn, item_id)]
                 if portfolio.oversold(existing + [(tx["day"], tx["kind"], tx["quantity"], 10**9)]):
                     raise importer.InputError("sprzedajesz więcej sztuk, niż masz w tym dniu")
@@ -300,7 +315,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
                 conn.close()
                 return item_view(request, item_id, error=str(err), form=form, status_code=400)
             db.add_transaction(conn, item_id, tx["kind"], tx["quantity"], tx["price"], tx["day"], note=note.strip(),
-                               market=_market(tx["kind"], csfloat))
+                               market=_market(tx["kind"], csfloat), steam_ref=ref)
         finally:
             conn.close()
         return redirect(f"/item/{item_id}?msg=tx_added")
@@ -350,13 +365,16 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             conn.close()
         form = {"kind": tx.kind, "quantity": str(tx.quantity), "price": format_money(tx.unit_price, currency)
                 .replace(" " + symbol, "").replace(" ", ""), "date": tx.date, "note": tx.note or "",
-                "csfloat": "1" if market == "csfloat" else ""}
+                "csfloat": "1" if market == "csfloat" else "",
+                "steam_ref": _fmt_ref(tx.steam_ref)}
         return render(request, "tx_edit.html", {"tx": tx, "item": item, "form": form, "error": None})
 
     @app.post("/tx/{tx_id}/edit")
     def edit_tx(request: Request, tx_id: int, kind: str = Form("buy"), quantity: str = Form(""),
-                price: str = Form(""), date: str = Form(""), note: str = Form(""), csfloat: str = Form("")):
-        form = {"kind": kind, "quantity": quantity, "price": price, "date": date, "note": note, "csfloat": csfloat}
+                price: str = Form(""), date: str = Form(""), note: str = Form(""), csfloat: str = Form(""),
+                steam_ref: str = Form("")):
+        form = {"kind": kind, "quantity": quantity, "price": price, "date": date, "note": note, "csfloat": csfloat,
+                "steam_ref": steam_ref}
         conn = connect()
         try:
             tx = db.get_transaction(conn, tx_id)
@@ -365,6 +383,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             item = db.get_item(conn, tx.item_id)
             try:
                 new = _parse_tx(kind, quantity, price, date, tz)
+                ref = _parse_ref(steam_ref)
                 others = [(t.date, t.kind, t.quantity, t.id) for t in db.list_transactions(conn, tx.item_id)
                           if t.id != tx_id]
                 if portfolio.oversold(others + [(new["day"], new["kind"], new["quantity"], tx_id)]):
@@ -373,7 +392,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
                 return render(request, "tx_edit.html", {"tx": tx, "item": item, "form": form, "error": str(err)},
                               status_code=400)
             db.update_transaction(conn, tx_id, new["kind"], new["quantity"], new["price"], new["day"], note.strip(),
-                                  market=_market(new["kind"], csfloat))
+                                  market=_market(new["kind"], csfloat), steam_ref=ref)
         finally:
             conn.close()
         return redirect(f"/item/{tx.item_id}?msg=tx_updated")
@@ -404,14 +423,15 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
     @app.post("/add")
     def add(request: Request, name: str = Form(""), quantity: str = Form(""), price: str = Form(""),
             date: str = Form(""), note: str = Form(""), watch: str = Form(""), force: str = Form(""),
-            csfloat: str = Form("")):
+            csfloat: str = Form(""), steam_ref: str = Form("")):
         form = {"name": name, "quantity": quantity, "price": price, "date": date, "note": note, "watch": watch,
-                "csfloat": csfloat, "posted": 1}
+                "csfloat": csfloat, "steam_ref": steam_ref, "posted": 1}
         conn = connect()
         try:
             try:
                 appid, item_name = importer.parse_name(name)
                 tx = None if watch else _parse_tx("buy", quantity, price, date, tz)
+                ref = None if watch else _parse_ref(steam_ref)
             except importer.InputError as err:
                 return render(request, "add.html", {"form": form, "error": str(err)}, status_code=400)
             res = catalog.resolve(conn, item_name, appid)
@@ -422,7 +442,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             item_id = db.ensure_item(conn, res.name or item_name, appid)
             if tx:
                 db.add_transaction(conn, item_id, "buy", tx["quantity"], tx["price"], tx["day"], note=note.strip(),
-                                   market=_market("buy", csfloat))
+                                   market=_market("buy", csfloat), steam_ref=ref)
         finally:
             conn.close()
         return redirect(f"/item/{item_id}?msg={'watch' if watch else 'added'}")
@@ -600,6 +620,21 @@ def _market(kind: str, csfloat: str) -> str | None:
     if kind != "buy":
         return None
     return "csfloat" if csfloat else "steam"
+
+
+def _parse_ref(text: str) -> int | None:
+    """Opcjonalna cena Steama w dniu zakupu (do mnożnika zakupu z CSFloata)."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        return importer.parse_amount(text)
+    except importer.InputError:
+        raise importer.InputError(f"niepoprawna cena Steama w dniu zakupu: „{text}”")
+
+
+def _fmt_ref(cents: int | None) -> str:
+    return f"{cents // 100},{cents % 100:02d}" if cents else ""
 
 
 def _parse_tx(kind: str, quantity: str, price: str, day: str, tz: str) -> dict:

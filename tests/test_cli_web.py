@@ -117,6 +117,14 @@ class WebTests(unittest.TestCase):
         self.assertEqual(data["series"][0]["d"], "2026-12-01")  # od pierwszego zakupu
         self.assertEqual(data["series"][-1]["v"], 11600)
 
+    def test_analysis_page(self):
+        r = self.client.get("/analysis")
+        self.assertEqual(r.status_code, 200)
+        for text in ("Zysk / strata w czasie", "Zmiana dzienna", "Zakupy w miesiącach", "Podział wg kategorii",
+                     "Największe pozycje", "Najlepsze i najgorsze", "Rynek zakupu", 'id="analysis-data"'):
+            self.assertIn(text, r.text)
+        self.assertIn('href="/analysis"', self.client.get("/").text)
+
     def test_item_page_and_transactions(self):
         r = self.client.get(f"/item/{self.item_id}")
         self.assertEqual(r.status_code, 200)

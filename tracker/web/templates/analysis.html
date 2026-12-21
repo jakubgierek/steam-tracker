@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Analiza · Steam Tracker{% endblock %}
+{% block content %}
+{% set s = summary %}
+<div class="page-head">
+  <h1>Analiza portfela</h1>
+  <p class="muted">Wartość {{ s.value | zl }} · zainwestowano {{ s.invested | zl }} · zysk/strata <span class="{{ s.unrealized | sign }}">{{ s.unrealized | zl_signed }} ({{ s.unrealized_pct | pct }})</span>{% if steam %} · na Steamie {{ s.steam_value | zl }}{% endif %}</p>
+</div>
+
+{% if not data.pl %}
+<section class="card"><p class="empty">Wykresy pojawią się po pobraniu pierwszych cen. <a href="/add">Dodaj przedmiot</a> albo <a href="/import">zaimportuj CSV</a>.</p></section>
+{% else %}
+<section class="card chart-card" aria-labelledby="pl-title">
+  <div class="card-head">
+    <h2 id="pl-title">Zysk / strata w czasie</h2>
+    <div class="range" role="group" aria-label="Zakres wykresu">
+      <button type="button" data-days="30">1 mies.</button>
+      <button type="button" data-days="90">3 mies.</button>
+      <button type="button" data-days="365">1 rok</button>
+      <button type="button" data-days="0" aria-pressed="true">Całość</button>
+    </div>
+  </div>
+  <div class="legend"></div>
+  <div id="pl-chart" class="chart" role="img" aria-label="Wykres zysku lub straty portfela w czasie"></div>
+  <p class="chart-note">Wartość posiadanych przedmiotów minus to, ile za nie zapłaciłeś — bez zysku ze sprzedaży{% if data.pl[-1].r %} (zrealizowany: {{ data.pl[-1].r | zl_signed }}){% endif %}.</p>
+</section>
+
+<div class="grid-2">
+  <section class="card chart-card" aria-labelledby="daily-title">
+    <h2 id="daily-title">Zmiana dzienna</h2>
+    <p class="muted small card-sub">Zmiana zysku/straty z dnia na dzień, ostatnie {{ data.daily | length }} dni</p>
+    <div id="daily-chart" class="chart chart-sm" role="img" aria-label="Słupki zmiany zysku lub straty dzień do dnia"></div>
+  </section>
+  <section class="card chart-card" aria-labelledby="monthly-title">
+    <h2 id="monthly-title">Zakupy w miesiącach</h2>
+    <p class="muted small card-sub">Ile wydałeś na zakupy w każdym miesiącu</p>
+    <div id="monthly-chart" class="chart chart-sm" role="img" aria-label="Słupki wydatków na zakupy w miesiącach"></div>
+  </section>
+</div>
+
+<div class="grid-2">
+  <section class="card chart-card" aria-labelledby="cat-title">
+    <h2 id="cat-title">Podział wg kategorii</h2>
+    <p class="muted small card-sub">Wartość posiadanych przedmiotów i udział w portfelu</p>
+    <div id="cat-bars"></div>
+  </section>
+  <section class="card chart-card" aria-labelledby="top-title">
+    <h2 id="top-title">Największe pozycje</h2>
+    <p class="muted small card-sub">Dziesięć najwięcej wartych pozycji</p>
+    <div id="top-bars"></div>
+  </section>
+</div>
+
+<div class="grid-2">
+  <section class="card chart-card" aria-labelledby="bw-title">
+    <h2 id="bw-title">Najlepsze i najgorsze</h2>
+    <p class="muted small card-sub">Zysk/strata pozycji w zł (od zakupu)</p>
+    <div id="bw-bars"></div>
+  </section>
+  <section class="card chart-card" aria-labelledby="mk-title">
+    <h2 id="mk-title">Rynek zakupu</h2>
+    <p class="muted small card-sub">Wartość sztuk kupionych na CSFloacie i na Steamie{% if data.median_ratio %} · na CSFloacie płacisz typowo {{ data.median_ratio | num(2) }} ceny Steama{% endif %}</p>
+    <div id="mk-bars"></div>
+  </section>
+</div>
+<script type="application/json" id="analysis-data">{{ data | tojson }}</script>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/chart.js?v={{ version }}"></script>
+<script src="/static/app.js?v={{ version }}"></script>
+<script>StPanel.analysis({ symbol: {{ symbol | tojson }}, steam: {{ steam | tojson }} });</script>
+{% endblock %}

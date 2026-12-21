@@ -17,7 +17,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DEFAULT_TZ = "Europe/Warsaw"
 
 SCHEMA = """
@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     note        TEXT,
     estimated   INTEGER NOT NULL DEFAULT 0,                -- 1 = cena szacunkowa do poprawienia
     created_at  TEXT    NOT NULL,
-    market      TEXT                                       -- steam | csfloat, NULL = domyślny rynek
+    market      TEXT,                                      -- steam | csfloat, NULL = domyślny rynek
+    steam_ref   INTEGER                                    -- cena Steama w dniu zakupu wpisana ręcznie (grosze)
 );
 
 CREATE INDEX IF NOT EXISTS idx_tx_item_date ON transactions (item_id, date);
@@ -127,6 +128,7 @@ _ADDED_COLUMNS = [
     ("items", "history_error", "TEXT"),
     ("prices", "source", "TEXT NOT NULL DEFAULT 'live'"),
     ("transactions", "market", "TEXT"),
+    ("transactions", "steam_ref", "INTEGER"),
 ]
 
 MARKETS = ("steam", "csfloat")
@@ -167,6 +169,7 @@ class Transaction:
     estimated: int = 0
     created_at: str = ""
     market: str | None = None  # steam | csfloat; None = domyślny rynek
+    steam_ref: int | None = None  # cena Steama w dniu zakupu wpisana ręcznie
 
 
 class ItemNotFound(Exception):
@@ -514,12 +517,13 @@ def add_transaction(
     estimated: bool = False,
     commit: bool = True,
     market: str | None = None,
+    steam_ref: int | None = None,
 ) -> int:
     cur = conn.execute(
-        "INSERT INTO transactions (item_id, kind, quantity, unit_price, date, note, estimated, created_at, market) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO transactions (item_id, kind, quantity, unit_price, date, note, estimated, created_at, market, "
+        "steam_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (item_id, kind, quantity, unit_price, str(day), note or None, int(estimated), iso(now_utc()),
-         market if market in MARKETS else None),
+         market if market in MARKETS else None, steam_ref if kind == "buy" and steam_ref else None),
     )
     bump_revision(conn)
     if commit:
@@ -529,13 +533,14 @@ def add_transaction(
 
 def update_transaction(
     conn: sqlite3.Connection, tx_id: int, kind: str, quantity: int, unit_price: int, day: str, note: str | None,
-    market: str | None = None,
+    market: str | None = None, steam_ref: int | None = None,
 ) -> None:
     with conn:
         conn.execute(
             "UPDATE transactions SET kind = ?, quantity = ?, unit_price = ?, date = ?, note = ?, estimated = 0, "
-            "market = ? WHERE id = ?",
-            (kind, quantity, unit_price, day, note or None, market if market in MARKETS else None, tx_id),
+            "market = ?, steam_ref = ? WHERE id = ?",
+            (kind, quantity, unit_price, day, note or None, market if market in MARKETS else None,
+             steam_ref if kind == "buy" and steam_ref else None, tx_id),
         )
         bump_revision(conn)
 
