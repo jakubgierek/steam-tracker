@@ -128,7 +128,7 @@
             {% set lot = lots.get(t.id) %}
             {% set dflt = '' if t.market else ' · rynek domyślny (zmień w edycji)' %}
             <td class="nowrap m-hide">{% if not lot %}<span class="muted">—</span>
-              {% elif lot.market == 'csfloat' %}<span class="badge" title="{% if lot.own %}Twoja cena {{ lot.paid | zl }} / cena Steama tego dnia {{ lot.steam_then | zl }}{% else %}brak ceny Steama z dnia zakupu — mnożnik zastępczy{% endif %}{{ dflt }}">CSFloat {% if lot.ratio %}{{ lot.ratio | num(2) }}{% else %}?{% endif %}</span>
+              {% elif lot.market == 'csfloat' %}<span class="badge badge-csfloat" title="{% if lot.own %}Twoja cena {{ lot.paid | zl }} / cena Steama tego dnia {{ lot.steam_then | zl }}{% else %}brak ceny Steama z dnia zakupu — mnożnik zastępczy{% endif %}{{ dflt }}">CSFloat {% if lot.ratio %}{{ lot.ratio | num(2) }}{% else %}?{% endif %}</span>
               {% else %}<span class="badge" title="wycena po cenie Steama{{ dflt }}">Steam</span>{% endif %}</td>
             <td class="row-actions">
               <a href="/tx/{{ t.id }}/edit">edytuj</a>
@@ -139,6 +139,13 @@
         </tbody>
       </table>
     </div>
+    {% if pos.holding.bought %}
+    <form method="post" action="/item/{{ item.id }}/market" class="ratio-form market-form">
+      <span class="muted small">Wszystkie zakupy tego przedmiotu:</span>
+      <button class="btn btn-ghost btn-sm" type="submit" name="market" value="csfloat">CSFloat</button>
+      <button class="btn btn-ghost btn-sm" type="submit" name="market" value="steam">Steam</button>
+    </form>
+    {% endif %}
     {% else %}
     <p class="empty">Brak transakcji — przedmiot jest tylko obserwowany.</p>
     {% endif %}

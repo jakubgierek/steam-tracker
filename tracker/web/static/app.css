@@ -360,6 +360,10 @@ sup { color: var(--text-3); }
 .alert .chips { margin-top: 0.6rem; }
 
 /* ---------- telefony ---------- */
+.badge-csfloat { color: #c7d2fe; background: rgba(129, 140, 248, 0.12); border-color: rgba(129, 140, 248, 0.28); }
+.market-form { align-items: center; margin: 0.9rem 0 0; }
+.btn-sm { padding: 0.35rem 0.8rem; font-size: 0.85rem; }
+
 @media (max-width: 900px) {
   .hero { grid-template-columns: minmax(0, 1fr); align-items: start; }
   .two-col { grid-template-columns: minmax(0, 1fr); gap: 0; }

@@ -115,6 +115,9 @@
             <span>
             <a href="/item/{{ p.item.id }}">{{ p.item.name }}</a>{% if p.tx_count and p.qty %}<span class="m-only muted small">{{ p.qty }} szt.</span>{% endif %}
             {% if p.watch_only %}<span class="badge">obserwowany</span>{% endif %}
+            {% if p.markets == ('csfloat',) %}<span class="badge badge-csfloat" title="{% if p.ratio %}cena Steama × {{ p.ratio | num(2) }} (Twoje zakupy / cena Steama z dnia zakupu){% endif %}{% if p.pending %} · {{ p.pending }} zak. czeka na historię cen{% endif %}">CSFloat{% if p.ratio %} {{ p.ratio | num(2) }}{% endif %}{% if p.pending %} ⏳{% endif %}</span>
+            {% elif p.markets == ('steam',) %}<span class="badge">Steam</span>
+            {% elif p.markets %}<span class="badge badge-csfloat" title="zakupy na Steamie i CSFloacie{% if p.ratio %} · mnożnik {{ p.ratio | num(2) }}{% endif %}">Steam + CSFloat</span>{% endif %}
             {% if p.closed %}<span class="badge">sprzedany</span>{% endif %}
             {% if p.estimated %}<span class="badge badge-warn" title="Cena zakupu szacunkowa — popraw">≈ cena zakupu</span>{% endif %}
             {% if catalog_loaded and not e and p.item.appid == 730 %}<a class="badge badge-err" href="/item/{{ p.item.id }}#rename" title="Nazwy nie ma w katalogu — kliknij, żeby poprawić">? popraw nazwę</a>

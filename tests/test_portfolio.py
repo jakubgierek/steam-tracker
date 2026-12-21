@@ -69,7 +69,7 @@ class PositionsAndSeriesTests(unittest.TestCase):
         a = db.ensure_item(self.conn, "A")
         db.add_transaction(self.conn, a, "buy", 2, 1000, "2026-11-20")  # przed pierwszą ceną
         self.price(a, datetime(2026, 12, 1, 8, tzinfo=UTC), 1200)
-        self.price(a, datetime(2026, 12, 1, 20, tzinfo=UTC), 1300)  # ostatnia w dniu wygrywa
+        self.price(a, datetime(2026, 12, 1, 20, tzinfo=UTC), 1300)  # w dniu: średnia 1250
         b = db.ensure_item(self.conn, "B")
         db.add_transaction(self.conn, b, "buy", 1, 3000, "2026-12-02")  # bez ceny -> po koszcie
         db.add_transaction(self.conn, a, "sell", 1, 2000, "2026-12-03")
@@ -82,11 +82,11 @@ class PositionsAndSeriesTests(unittest.TestCase):
         self.assertEqual(len(days), 16)
         by_day = {p.day: p for p in series}
         self.assertEqual((by_day["2026-11-20"].value, by_day["2026-11-20"].invested), (2000, 2000))  # bez ceny: koszt
-        self.assertEqual((by_day["2026-12-01"].value, by_day["2026-12-01"].invested), (2600, 2000))
-        self.assertEqual((by_day["2026-12-02"].value, by_day["2026-12-02"].invested), (2600 + 3000, 5000))
+        self.assertEqual((by_day["2026-12-01"].value, by_day["2026-12-01"].invested), (2500, 2000))
+        self.assertEqual((by_day["2026-12-02"].value, by_day["2026-12-02"].invested), (2500 + 3000, 5000))
         # sprzedaż 1 szt. po 20 zł, średni koszt 10 zł -> zrealizowane +10 zł
         self.assertEqual(by_day["2026-12-03"].realized, 1000)
-        self.assertEqual((by_day["2026-12-03"].value, by_day["2026-12-03"].invested), (1300 + 3000, 1000 + 3000))
+        self.assertEqual((by_day["2026-12-03"].value, by_day["2026-12-03"].invested), (1250 + 3000, 1000 + 3000))
         self.assertEqual(by_day["2026-12-05"].value, 1100 + 3000)  # cena przechodzi na kolejne dni
 
     def test_series_empty_without_prices(self):

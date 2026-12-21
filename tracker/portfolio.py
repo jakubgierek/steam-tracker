@@ -52,7 +52,9 @@ def typical_ratio(pairs) -> float | None:
 
 
 MANUAL_RATIO_KEY = "cash_ratio_manual"
-RATIO_LOOKBACK_DAYS = 7  # cena Steama najwyżej tyle dni przed zakupem
+RATIO_LOOKBACK_DAYS = 7  # cena Steama najwyżej tyle dni przed zakupem…
+RATIO_LOOKAHEAD_DAYS = 3  # …a gdy jej nie ma — najwyżej tyle dni po zakupie
+MIN_FALLBACK_LOTS = 5  # mniej zakupów z własnym mnożnikiem to za mało na mnożnik zastępczy
 
 
 @dataclass
@@ -100,13 +102,20 @@ def lots(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[list[Lot
         info.manual = float(manual) if manual else None
     except ValueError:
         info.manual = None
+    # cena Steama z dnia zakupu: średnia z najbliższego dnia z ceną — najpierw do tygodnia wstecz,
+    # potem do 3 dni po zakupie
     rows = conn.execute(
         "SELECT t.id, t.item_id, t.date, t.quantity, t.unit_price, COALESCE(t.market, ?) AS market, "
-        "(SELECT COALESCE(p.median, p.lowest) FROM prices p WHERE p.item_id = t.item_id AND p.day <= t.date "
-        "  AND p.day >= date(t.date, ?) AND COALESCE(p.median, p.lowest) IS NOT NULL "
-        "  ORDER BY p.day DESC, p.id DESC LIMIT 1) AS steam "
+        "COALESCE("
+        " (SELECT AVG(COALESCE(p.median, p.lowest)) FROM prices p WHERE p.item_id = t.item_id AND p.day = "
+        "   (SELECT MAX(q.day) FROM prices q WHERE q.item_id = t.item_id AND q.day <= t.date "
+        "    AND q.day >= date(t.date, ?) AND COALESCE(q.median, q.lowest) IS NOT NULL)),"
+        " (SELECT AVG(COALESCE(p.median, p.lowest)) FROM prices p WHERE p.item_id = t.item_id AND p.day = "
+        "   (SELECT MIN(q.day) FROM prices q WHERE q.item_id = t.item_id AND q.day > t.date "
+        "    AND q.day <= date(t.date, ?) AND COALESCE(q.median, q.lowest) IS NOT NULL))"
+        ") AS steam "
         "FROM transactions t WHERE t.kind = 'buy' ORDER BY t.date, t.id",
-        (info.default_market, f"-{RATIO_LOOKBACK_DAYS} days"),
+        (info.default_market, f"-{RATIO_LOOKBACK_DAYS} days", f"+{RATIO_LOOKAHEAD_DAYS} days"),
     ).fetchall()
     out = []
     for r in rows:
@@ -115,8 +124,12 @@ def lots(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[list[Lot
             own = _ratio(r["unit_price"], r["steam"])
             if own is not None:
                 own = min(own, 1.0)  # drożej niż na Steamie: wycena nie wyżej niż cena Steama
+        steam = round(r["steam"]) if r["steam"] is not None else None
+        if own is not None:
+            own = _ratio(r["unit_price"], steam)
+            own = min(own, 1.0) if own is not None else None
         out.append(Lot(r["id"], r["item_id"], r["date"], r["quantity"], r["unit_price"], r["market"],
-                       r["steam"], own))
+                       steam, own))
     csf = [lot for lot in out if lot.market == "csfloat"]
     info.csfloat_total = len(csf)
     info.steam_total = len(out) - len(csf)
@@ -125,7 +138,8 @@ def lots(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[list[Lot
     info.median = _median(owns) if owns else None
     if info.manual:
         info.fallback, info.fallback_kind = info.manual, "manual"
-    elif info.median:
+    elif info.median and info.csfloat_n >= MIN_FALLBACK_LOTS:
+        # kilka zakupów to za mało (np. same najnowsze, zanim pobierze się historia) — wtedy bez zastępczego
         info.fallback, info.fallback_kind = info.median, "purchases"
     for lot in out:
         lot.ratio = 1.0 if lot.market == "steam" else (lot.own if lot.own is not None else info.fallback)
@@ -218,7 +232,9 @@ class Position:
     tx_count: int = 0
     cash: sqlite3.Row | None = None  # ostatnia cena ze Skinporta (price, day, volume, win)
     ratio: float | None = None  # mnożnik ceny Steama do szacunku wyceny gotówkowej
-    ratio_kind: str | None = None  # manual | skinport | purchases
+    ratio_kind: str | None = None  # lots | None
+    markets: tuple = ()  # rynki zakupów: ("csfloat",), ("steam",) albo oba
+    pending: int = 0  # zakupy z CSFloata bez ceny Steama z dnia zakupu (czekają na historię)
 
     @property
     def steam_price(self) -> int | None:
@@ -315,10 +331,18 @@ def _attach_cash(conn: sqlite3.Connection, positions_: list[Position], lot_list:
     if lot_list is None:
         lot_list, _ = lots(conn)
     ratios = item_ratios(lot_list)
+    markets: dict[int, set] = {}
+    pending: dict[int, int] = {}
+    for lot in lot_list:
+        markets.setdefault(lot.item_id, set()).add(lot.market)
+        if lot.market == "csfloat" and lot.own is None:
+            pending[lot.item_id] = pending.get(lot.item_id, 0) + 1
     for p in positions_:
         p.cash = cash.get(p.item.id)
         p.ratio = ratios.get(p.item.id)
         p.ratio_kind = "lots" if p.ratio else None
+        p.markets = tuple(sorted(markets.get(p.item.id, ())))
+        p.pending = pending.get(p.item.id, 0)
 
 
 def positions(conn: sqlite3.Connection) -> list[Position]:

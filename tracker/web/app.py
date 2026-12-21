@@ -35,6 +35,7 @@ MESSAGES = {
     "ratio": "Zapisano mnożnik zastępczy.",
     "ratio_auto": "Mnożnik zastępczy liczy się znowu z Twoich zakupów.",
     "market": "Zapisano domyślny rynek zakupów — wycena przeliczona.",
+    "item_market": "Zmieniono rynek wszystkich zakupów tego przedmiotu.",
     "history": "Historia cen w kolejce — worker pobiera ją przed zwykłym odświeżeniem cen, jeden przedmiot na zapytanie.",
     "renamed": "Zmieniono nazwę — cena zostanie pobrana przy najbliższym zapytaniu workera.",
     "catalog": "Worker pobierze katalog przedmiotów w ciągu minuty.",
@@ -303,6 +304,16 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         finally:
             conn.close()
         return redirect(f"/item/{item_id}?msg=tx_added")
+
+    @app.post("/item/{item_id}/market")
+    def item_market(item_id: int, market: str = Form("")):
+        conn = connect()
+        try:
+            if market in db.MARKETS and db.get_item(conn, item_id) is not None:
+                db.set_item_market(conn, item_id, market)
+        finally:
+            conn.close()
+        return redirect(f"/item/{item_id}?msg=item_market")
 
     @app.post("/item/{item_id}/refresh")
     def refresh(item_id: int):

@@ -220,20 +220,33 @@ class MarketTests(unittest.TestCase):
 
     def test_fallback_for_lot_without_steam_price(self):
         db.set_default_market(self.conn, "csfloat")
+        c = self.item("C", now=1000)
+        db.add_transaction(self.conn, c, "buy", 1, 500, "2025-03-10")  # brak ceny Steama z tamtego dnia
         for n, paid in (("A", 70), ("B", 80)):
             i = self.item(n, now=100)
             self.steam(i, "2025-03-10", 100)
             db.add_transaction(self.conn, i, "buy", 1, paid, "2025-03-10")
-        c = self.item("C", now=1000)
-        db.add_transaction(self.conn, c, "buy", 1, 500, "2025-03-10")  # brak ceny Steama z tamtego dnia
+        _, info = portfolio.lots(self.conn)
+        self.assertEqual((info.csfloat_n, info.fallback), (2, None))  # 2 zakupy to za mało na zastępczy
+        self.assertEqual(portfolio.position(self.conn, c).price, 1000)  # do czasu historii: cena Steama
+        for n, paid in (("D", 75), ("E", 75), ("F", 75)):
+            i = self.item(n, now=100)
+            self.steam(i, "2025-03-09", 100)  # dzień przed zakupem
+            db.add_transaction(self.conn, i, "buy", 1, paid, "2025-03-10")
         lots, info = portfolio.lots(self.conn)
         self.assertAlmostEqual(info.median, 0.75)
-        self.assertEqual((info.csfloat_n, info.csfloat_total, info.fallback_kind), (2, 3, "purchases"))
+        self.assertEqual((info.csfloat_n, info.csfloat_total, info.fallback_kind), (5, 6, "purchases"))
         self.assertEqual(portfolio.position(self.conn, c).price, 750)
         db.set_meta(self.conn, {portfolio.MANUAL_RATIO_KEY: 0.6})
         self.assertEqual(portfolio.position(self.conn, c).price, 600)
         self.assertEqual(portfolio.position(self.conn, self.conn.execute(
             "SELECT id FROM items WHERE market_hash_name = 'A'").fetchone()[0]).price, 70)  # własny mnożnik zostaje
+
+    def test_price_a_few_days_after_purchase_counts(self):
+        a = self.item("A", now=200)
+        self.steam(a, "2026-12-14", 100)  # worker zaczął pobierać 2 dni po zakupie
+        db.add_transaction(self.conn, a, "buy", 1, 70, "2026-12-12", market="csfloat")
+        self.assertAlmostEqual(portfolio.position(self.conn, a).ratio, 0.7)
 
     def test_never_above_steam(self):
         a = self.item("A", now=100)
@@ -283,6 +296,56 @@ class MarketTests(unittest.TestCase):
         r = client.get("/add")
         self.assertIn('name="csfloat" value="1" checked', r.text)  # domyślny rynek: CSFloat
         self.conn = self.tmp.connect()
+
+    def test_csv_watch_rule_and_explicit_market_in_export(self):
+        from tracker import importer
+        rows, errors = importer.parse_csv(
+            "Kilowatt Case;;;;;obserwowany\nRecoil Case;;;;obserwuj\nClutch Case;1;0,50;2025-01-01;;Obserwowany\n"
+            "Fracture Case;2;0,40;2025-01-01;;csfloat\nGallery Case;1;3,00;2025-01-01", "2026-12-21")
+        self.assertEqual([(r.name, r.kind, r.market) for r in rows],
+                         [("Kilowatt Case", None, None), ("Recoil Case", None, None),
+                          ("Fracture Case", "buy", "csfloat"), ("Gallery Case", "buy", None)])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("obserwowany przedmiot nie ma ilości", errors[0])
+        importer.apply_rows(self.conn, rows)
+        db.set_default_market(self.conn, "csfloat")
+        text = importer.export_csv(self.conn)
+        self.assertIn("Gallery Case;1;3,00;2025-01-01;kupno;csfloat", text)  # domyślny rynek wpisany wprost
+        self.assertIn("Kilowatt Case;;;;;obserwowany", text)
+        rows2, errors2 = importer.parse_csv(text, "2026-12-21")
+        self.assertEqual(errors2, [])
+        self.assertEqual(sorted((r.name, r.kind, r.market) for r in rows2),
+                         sorted([("Fracture Case", "buy", "csfloat"), ("Gallery Case", "buy", "csfloat"),
+                                 ("Kilowatt Case", None, None), ("Recoil Case", None, None)]))
+
+    def test_item_badges_and_bulk_market(self):
+        a = self.item("A", now=200)
+        self.steam(a, "2025-03-10", 100)
+        db.add_transaction(self.conn, a, "buy", 1, 70, "2025-03-10", market="csfloat")
+        db.add_transaction(self.conn, a, "buy", 1, 100, "2025-03-10", market="steam")
+        b = self.item("B", now=200)
+        db.add_transaction(self.conn, b, "buy", 1, 70, "2024-01-10", market="csfloat")  # bez historii
+        by = {p.item.id: p for p in portfolio.positions(self.conn)}
+        self.assertEqual((by[a].markets, by[a].pending), (("csfloat", "steam"), 0))
+        self.assertEqual((by[b].markets, by[b].pending), (("csfloat",), 1))
+        self.conn.close()
+        client = TestClient(create_app(self.tmp.path, WorkerConfig()))
+        r = client.get("/")
+        self.assertIn("Steam + CSFloat", r.text)
+        self.assertIn("czeka na historię", r.text)
+        r = client.post(f"/item/{a}/market", data={"market": "csfloat"}, follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.conn = self.tmp.connect()
+        self.assertEqual({t.market for t in db.list_transactions(self.conn, a)}, {"csfloat"})
+        self.assertAlmostEqual(portfolio.position(self.conn, a).ratio, 0.85)
+
+    def test_daily_price_is_the_average_of_the_day(self):
+        a = self.item("A")
+        db.save_price(self.conn, a, "PLN", None, 100, 1, when=datetime(2026, 12, 15, 8, tzinfo=UTC))
+        db.save_price(self.conn, a, "PLN", None, 120, 1, when=datetime(2026, 12, 15, 20, tzinfo=UTC))
+        self.conn.commit()
+        closes = db.daily_closes(self.conn, a)
+        self.assertEqual([(c["day"], c["median"]) for c in closes], [("2026-12-15", 110)])
 
     def test_routes_for_fallback_ratio(self):
         self.conn.close()

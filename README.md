@@ -283,7 +283,9 @@ Każdy zakup ma rynek (pole „Kupione na CSFloacie” przy dodawaniu i edycji, 
 Mnożnik przedmiotu to średnia mnożników jego zakupów ważona liczbą sztuk (na wykresie: tylko zakupów do danego dnia). Mnożnik nie przekracza 1 — wycena nie jest wyższa niż cena Steama.
 
 - **Domyślny rynek** (strona Status albo `python -m tracker market csfloat`) dotyczy zakupów bez zaznaczonego rynku, np. z importu. Kupujesz głównie na CSFloacie? Ustaw CSFloat i odznacz tylko zakupy ze Steama.
-- Zakup z CSFloata, dla którego nie ma jeszcze ceny Steama z dnia zakupu (historia się pobiera), dostaje **mnożnik zastępczy**: medianę Twoich pozostałych zakupów z CSFloata albo wartość ustawioną ręcznie (`python -m tracker ratio 0,75`, `ratio auto`).
+- Na stronie przedmiotu, pod transakcjami, są przyciski **„Wszystkie zakupy tego przedmiotu: CSFloat / Steam”**. W tabeli pozycji przy każdym przedmiocie widać znaczek rynku (z mnożnikiem; ⏳ = zakup czeka na historię cen z dnia zakupu).
+- Cena Steama „z dnia zakupu” to średnia z tego dnia; bez niej — z najbliższego dnia do tygodnia wcześniej, a potem do 3 dni później.
+- Zakup z CSFloata, dla którego nie ma jeszcze ceny Steama z dnia zakupu (historia się pobiera), dostaje **mnożnik zastępczy**: medianę Twoich pozostałych zakupów z CSFloata (gdy jest ich co najmniej 5) albo wartość ustawioną ręcznie (`python -m tracker ratio 0,75`, `ratio auto`). Bez tego liczony jest po cenie Steama, dopóki historia nie dojdzie.
 
 ### Ceny ze Skinporta
 
@@ -313,18 +315,18 @@ nazwa;ilość;cena;data;typ;rynek
 AK-47 | Redline (Field-Tested);2;52,10;2026-11-03
 https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026;;csfloat
 Dreams & Nightmares Case;10;7,50;2026-12-01;sprzedaż
-Kilowatt Case
+Kilowatt Case;;;;;obserwowany
 ```
 
 - **nazwa**: jak na rynku Steam (po angielsku, ze stanem w nawiasie; wielkość liter nie ma znaczenia) albo link do przedmiotu na rynku. Nazwy spoza katalogu są zgłaszane z podpowiedzią poprawnej;
 - **ilość** i **cena** za sztukę: razem albo wcale (sama nazwa = tylko obserwowanie ceny);
 - **data**: `RRRR-MM-DD` albo `DD.MM.RRRR`; pusta = dzisiaj;
 - **typ**: pusty / `kupno` albo `sprzedaż`;
-- **rynek** (przy kupnie): `steam` albo `csfloat`; pusty = domyślny rynek ustawiony w panelu. Nagłówek jest opcjonalny.
+- **rynek**: przy kupnie `steam` albo `csfloat` (pusty = domyślny rynek ustawiony w panelu); `obserwowany` = tylko obserwowanie ceny, bez ilości i ceny (to samo co sama nazwa). Nagłówek jest opcjonalny.
 
 Najpierw widzisz podgląd. Przy jakimkolwiek błędzie nic nie jest zapisywane, a panel pokazuje numery wierszy do poprawienia.
 
-**Eksport:** na stronie Import przycisk „Pobierz eksport CSV” (albo `python -m tracker export plik.csv`) zapisuje wszystkie transakcje i obserwowane przedmioty w tym samym formacie. Taki plik można edytować i wczytać z powrotem, np. do nowej, pustej bazy. Wczytanie go ponownie do tej samej bazy doda transakcje drugi raz.
+**Eksport:** na stronie Import przycisk „Pobierz eksport CSV” (albo `python -m tracker export plik.csv`) zapisuje wszystkie transakcje i obserwowane przedmioty w tym samym formacie — z rynkiem wpisanym przy każdym zakupie i „obserwowany” przy obserwowanych. Taki plik można edytować i wczytać z powrotem, np. do nowej, pustej bazy. Wczytanie go ponownie do tej samej bazy doda transakcje drugi raz.
 
 ## Komendy terminala
 

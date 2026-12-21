@@ -540,6 +540,17 @@ def update_transaction(
         bump_revision(conn)
 
 
+def set_item_market(conn: sqlite3.Connection, item_id: int, market: str) -> int:
+    """Ustawia rynek wszystkich zakupów przedmiotu. Zwraca liczbę zmienionych zakupów."""
+    if market not in MARKETS:
+        raise ValueError(market)
+    with conn:
+        n = conn.execute("UPDATE transactions SET market = ? WHERE item_id = ? AND kind = 'buy'",
+                         (market, item_id)).rowcount
+        bump_revision(conn)
+    return n
+
+
 def default_market(conn: sqlite3.Connection) -> str:
     value = get_meta(conn, DEFAULT_MARKET_KEY)
     return value if value in MARKETS else "steam"
@@ -599,11 +610,13 @@ def price_history(conn: sqlite3.Connection, item_id: int, limit: int | None = No
 
 
 def daily_closes(conn: sqlite3.Connection, item_id: int | None = None) -> list[sqlite3.Row]:
-    """Ostatnia cena Steama każdego przedmiotu w każdym dniu."""
+    """Średnia cena Steama każdego przedmiotu w każdym dniu (worker pobiera ją do 2× dziennie;
+    dni z historii Steama mają jedną dzienną medianę sprzedaży)."""
     where, args = ("WHERE item_id = ?", (item_id,)) if item_id is not None else ("", ())
     return conn.execute(
-        "SELECT item_id, day, lowest, median, volume, source FROM prices WHERE id IN "
-        f"(SELECT MAX(id) FROM prices {where} GROUP BY item_id, day) ORDER BY day, item_id",
+        "SELECT item_id, day, CAST(ROUND(AVG(lowest)) AS INTEGER) AS lowest, "
+        "CAST(ROUND(AVG(median)) AS INTEGER) AS median, MAX(volume) AS volume, MIN(source) AS source "
+        f"FROM prices {where} GROUP BY item_id, day ORDER BY day, item_id",
         args,
     ).fetchall()
 

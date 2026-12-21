@@ -6,13 +6,14 @@ Kolumny (średnik, przecinek albo tabulator; nagłówek opcjonalny):
     AK-47 | Redline (Field-Tested);2;52,10;2026-11-03
     https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026;;csfloat
     Dreams & Nightmares Case;10;7,50;2026-12-01;sprzedaż
-    Kilowatt Case
+    Kilowatt Case;;;;;obserwowany
 
   * nazwa — dokładna nazwa z rynku Steam albo link do przedmiotu na rynku,
   * ilość i cena za sztukę — razem albo wcale (sama nazwa = tylko obserwowanie ceny),
   * data — RRRR-MM-DD albo DD.MM.RRRR; pusta = dzisiaj,
   * typ — kupno (domyślnie) albo sprzedaż,
-  * rynek — steam albo csfloat (przy kupnie; puste = domyślny rynek z panelu).
+  * rynek — steam albo csfloat (przy kupnie; puste = domyślny rynek z panelu) albo obserwowany
+    (tylko obserwowanie ceny, bez ilości i ceny — to samo co sama nazwa).
 
 Import jest „wszystko albo nic”: przy jakimkolwiek błędzie nic nie jest zapisywane.
 """
@@ -114,6 +115,7 @@ def parse_kind(text: str) -> str:
 
 CSFLOAT_WORDS = {"csfloat", "cs float", "float", "cf", "csf"}
 STEAM_WORDS = {"steam", "scm", "s"}
+WATCH_WORDS = {"obserwowany", "obserwuj", "obserwowane", "obserwacja", "watch", "watchlist", "o"}
 
 
 def parse_market(text: str) -> str | None:
@@ -152,6 +154,12 @@ def parse_csv(text: str, today: str | None = None, default_appid: int = 730) -> 
         name, qty, price, day, kind, market = cells[:6]
         try:
             appid, name = parse_name(name, default_appid)
+            watch = market.strip().lower() in WATCH_WORDS or kind.strip().lower() in WATCH_WORDS
+            if watch:
+                if qty or price:
+                    raise InputError("obserwowany przedmiot nie ma ilości ani ceny (usuń je albo zmień rynek)")
+                rows.append(Row(n, appid, name, None, None, None, None))
+                continue
             if not qty and not price:
                 if kind.strip():
                     raise InputError("sprzedaż wymaga ilości i ceny")
@@ -218,7 +226,8 @@ def _fmt_amount(cents: int) -> str:
 def export_csv(conn: sqlite3.Connection) -> str:
     """Wszystkie transakcje (i obserwowane przedmioty) w tym samym formacie, który przyjmuje import.
 
-    Plik z eksportu można wczytać z powrotem (np. do nowej bazy) bez zmian.
+    Każdy zakup ma wpisany rynek (także ten domyślny), a obserwowane przedmioty — „obserwowany”,
+    więc plik da się wczytać z powrotem (np. do nowej bazy) bez zmian i bez zależności od ustawień.
     """
     from urllib.parse import quote
 
@@ -226,6 +235,7 @@ def export_csv(conn: sqlite3.Connection) -> str:
     writer = csv.writer(out, delimiter=";", lineterminator="\r\n")
     writer.writerow(["nazwa", "ilość", "cena", "data", "typ", "rynek"])
     items = {i.id: i for i in db.list_items(conn)}
+    default_market = db.default_market(conn)
 
     def name_of(item) -> str:
         if item.appid == 730:
@@ -239,10 +249,11 @@ def export_csv(conn: sqlite3.Connection) -> str:
             continue
         with_tx.add(item.id)
         writer.writerow([name_of(item), t.quantity, _fmt_amount(t.unit_price), t.date,
-                         "kupno" if t.kind == "buy" else "sprzedaż", t.market or ""])
+                         "kupno" if t.kind == "buy" else "sprzedaż",
+                         (t.market or default_market) if t.kind == "buy" else ""])
     for item in sorted(items.values(), key=lambda i: i.name.lower()):
         if item.id not in with_tx:
-            writer.writerow([name_of(item), "", "", "", "", ""])
+            writer.writerow([name_of(item), "", "", "", "", "obserwowany"])
     return "\ufeff" + out.getvalue()  # BOM, żeby Excel poprawnie pokazał polskie znaki i ™/★
 
 
