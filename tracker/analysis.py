@@ -1,4 +1,5 @@
-"""Dane do strony „Analiza”: podział portfela, ranking pozycji, zakupy w miesiącach, zmiany dzienne."""
+"""Dane do strony „Analiza”: podział portfela, ranking pozycji, zakupy w miesiącach, zmiany dzienne,
+gotówka czy środki Steam."""
 
 from __future__ import annotations
 
@@ -51,40 +52,56 @@ def build(conn: sqlite3.Connection, items: list[portfolio.Position], series: lis
     best_worst = [{"label": p.item.name, "id": p.item.id, "value": p.unrealized, "pct": p.unrealized_pct}
                   for p in gainers + list(reversed(losers))]
 
-    # rynek zakupu (wartość posiadanych sztuk wg rynku zakupów)
-    lots, info = portfolio.lots(conn)
-    qty_by: dict[int, dict[str, int]] = {}
-    for lot in lots:
-        qty_by.setdefault(lot.item_id, {}).setdefault(lot.market, 0)
-        qty_by[lot.item_id][lot.market] += lot.quantity
-    markets = {"csfloat": 0, "steam": 0}
-    for p in held:
-        q = qty_by.get(p.item.id, {})
-        bought = sum(q.values())
-        if not bought:
-            continue
-        for market, n in q.items():
-            markets[market] = markets.get(market, 0) + round(value(p) * n / bought)
-    market_rows = [{"label": "CSFloat" if k == "csfloat" else "Steam", "value": v, "share": share(v)}
-                   for k, v in sorted(markets.items(), key=lambda kv: -kv[1]) if v]
+    # gotówka czy środki Steam: koszt posiadanych, wydane i otrzymane łącznie, zysk ze sprzedaży
+    _, info = portfolio.lots(conn)
+    funds = {}
+    for key in db.FUNDS:
+        funds[key] = {"key": key, "label": "Gotówka" if key == "cash" else "Środki Steam",
+                      "invested": 0, "spent": 0, "received": 0, "realized": 0, "buys": 0, "sells": 0}
+    for p in items:
+        h = p.holding
+        funds["cash"]["invested"] += h.cost_cash if p.qty > 0 else 0
+        funds["steam"]["invested"] += h.cost_steam if p.qty > 0 else 0
+        funds["cash"]["spent"] += h.spent_cash
+        funds["steam"]["spent"] += h.spent_steam
+        funds["cash"]["received"] += h.received_cash
+        funds["steam"]["received"] += h.received_steam
+        funds["cash"]["realized"] += h.realized_cash
+        funds["steam"]["realized"] += h.realized_steam
+    invested_total = sum(f["invested"] for f in funds.values())
+    for f in funds.values():
+        f["share"] = f["invested"] / invested_total if invested_total else 0.0
+        f["net"] = f["spent"] - f["received"]
 
-    # zakupy i sprzedaże w miesiącach
+    # zakupy i sprzedaże w miesiącach (z podziałem na środki)
+    default_funds = db.default_funds(conn)
     months: dict[str, dict] = {}
+
+    def month(key: str) -> dict:
+        return {"month": key, "spent": 0, "received": 0, "buys": 0, "sells": 0,
+                "spent_cash": 0, "spent_steam": 0, "received_cash": 0, "received_steam": 0}
+
     for t in db.list_transactions(conn):
-        m = months.setdefault(t.date[:7], {"month": t.date[:7], "spent": 0, "received": 0, "buys": 0, "sells": 0})
+        m = months.setdefault(t.date[:7], month(t.date[:7]))
+        amount = t.quantity * t.unit_price
+        src = "cash" if (t.funds or default_funds) == "cash" else "steam"
         if t.kind == "buy":
-            m["spent"] += t.quantity * t.unit_price
+            m["spent"] += amount
+            m["spent_" + src] += amount
             m["buys"] += 1
+            funds[src]["buys"] += 1
         else:
-            m["received"] += t.quantity * t.unit_price
+            m["received"] += amount
+            m["received_" + src] += amount
             m["sells"] += 1
+            funds[src]["sells"] += 1
     monthly = [months[k] for k in sorted(months)]
     if monthly:  # miesiące bez zakupów też na osi
         out, (y, mo) = [], map(int, monthly[0]["month"].split("-"))
         last = monthly[-1]["month"]
         while True:
             key = f"{y:04d}-{mo:02d}"
-            out.append(months.get(key, {"month": key, "spent": 0, "received": 0, "buys": 0, "sells": 0}))
+            out.append(months.get(key, month(key)))
             if key >= last:
                 break
             mo += 1
@@ -101,14 +118,19 @@ def build(conn: sqlite3.Connection, items: list[portfolio.Position], series: lis
     pl_series = [{"d": p["d"], "pl": p["v"] - p["i"], "pls": (p["s"] - p["i"]) if p.get("s") is not None else None,
                   "r": p["r"]} for p in series]
 
+    # zainwestowane w czasie wg środków (koszt posiadanych sztuk na koniec dnia)
+    funds_series = [{"d": p["d"], "c": p.get("ic", 0), "w": p.get("iw", 0)} for p in series]
+
     return {
         "total": total,
         "categories": categories,
         "top": top,
         "best_worst": best_worst,
-        "markets": market_rows,
+        "funds": [funds["cash"], funds["steam"]],
+        "funds_series": funds_series,
         "monthly": monthly,
         "daily": daily,
         "pl": pl_series,
-        "median_ratio": info.median,
+        "median_ratio": info.median,  # zakupy za gotówkę: typowo tyle ceny Steama
+        "steam_median_ratio": info.steam_median,
     }

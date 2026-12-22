@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_funds.html" import funds_field %}
 {% block title %}Edycja transakcji · Steam Tracker{% endblock %}
 {% block content %}
 <p class="crumbs"><a href="/item/{{ item.id }}">← {{ item.name }}</a></p>
@@ -21,9 +22,9 @@
       <label>Data<input name="date" type="date" value="{{ form.date }}" max="{{ today }}"></label>
       <label>Notatka<input name="note" value="{{ form.note }}" maxlength="200" autocomplete="off"></label>
     </div>
-    <label class="check"><input type="checkbox" name="csfloat" value="1" {% if form.csfloat %}checked{% endif %}> Kupione na CSFloacie (nie na Steamie)</label>
+    {{ funds_field(form.funds, "funds-label", "Kupno: czym zapłaciłeś — gotówką (np. na CSFloacie) czy środkami z portfela Steam. Sprzedaż: gdzie trafiły pieniądze." ~ (" Teraz: domyślne środki." if form.funds_default else "")) }}
     <label>Cena Steama w dniu zakupu (opcjonalnie)<input name="steam_ref" inputmode="decimal" value="{{ form.steam_ref or '' }}" placeholder="pusto = z historii Steama" autocomplete="off"></label>
-    <p class="muted small">Zakup z CSFloata jest wyceniany ceną Steama × (Twoja cena / cena Steama w dniu zakupu). Wpisz cenę Steama z tamtego dnia, jeśli pamiętasz ją lepiej niż historia Steama.</p>
+    <p class="muted small">Zakup jest porównany z ceną Steama z dnia zakupu: wycena = cena Steama × (Twoja cena / cena Steama wtedy). Wpisz cenę Steama z tamtego dnia, jeśli pamiętasz ją lepiej niż historia Steama.</p>
     <div class="form-actions">
       <button class="btn" type="submit">Zapisz</button>
       <a class="btn btn-ghost" href="/item/{{ item.id }}">Anuluj</a>

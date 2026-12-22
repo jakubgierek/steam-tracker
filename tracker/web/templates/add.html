@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_funds.html" import funds_field %}
 {% block title %}Dodaj · Steam Tracker{% endblock %}
 {% block content %}
 <section class="card narrow">
@@ -32,10 +33,9 @@
       <label>Data zakupu<input name="date" type="date" value="{{ form.date or today }}" max="{{ today }}"></label>
       <label>Notatka<input name="note" value="{{ form.note or '' }}" maxlength="200" autocomplete="off"></label>
     </div>
-    {% set csf = (form.csfloat if form.posted else (form.csfloat if form.csfloat is defined else default_market == 'csfloat')) %}
-    <label class="check"><input type="checkbox" name="csfloat" value="1" {% if csf %}checked{% endif %}> Kupione na CSFloacie (nie na Steamie)</label>
+    {{ funds_field(form.funds if form.posted else default_funds, "funds-label", "Czym zapłaciłeś: gotówką (np. na CSFloacie) czy środkami z portfela Steam.") }}
     <label>Cena Steama w dniu zakupu (opcjonalnie)<input name="steam_ref" inputmode="decimal" value="{{ form.steam_ref or '' }}" placeholder="pusto = z historii Steama" autocomplete="off"></label>
-    <p class="muted small">Zakup z CSFloata jest wyceniany ceną Steama × (Twoja cena / cena Steama z dnia zakupu). Domyślny rynek ustawisz na stronie <a href="/status#wycena">Status</a>.</p>
+    <p class="muted small">Zakup jest porównany z ceną Steama z dnia zakupu: wycena = cena Steama × (Twoja cena / cena Steama wtedy). Domyślne środki ustawisz na stronie <a href="/status#wycena">Status</a>.</p>
     <label class="check"><input type="checkbox" name="watch" value="1" {% if form.watch %}checked{% endif %}> Tylko obserwuj cenę (bez zakupu)</label>
     <p class="muted small">Ten sam przedmiot kupiony kilka razy? Dodaj go znowu — każdy zakup zapisuje się osobno, a średnia cena liczy się sama. Cenę z rynku pobierze worker w ciągu kilku minut.</p>
     <button class="btn" type="submit">Dodaj</button>

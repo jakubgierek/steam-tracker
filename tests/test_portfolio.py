@@ -46,20 +46,20 @@ class PositionsAndSeriesTests(unittest.TestCase):
         a = db.ensure_item(self.conn, "A")
         b = db.ensure_item(self.conn, "B")
         w = db.ensure_item(self.conn, "Watched")
-        db.add_transaction(self.conn, a, "buy", 2, 1000, "2026-12-01")
+        db.add_transaction(self.conn, a, "buy", 2, 1500, "2026-12-01")  # po cenie Steama z tamtych dni
         db.add_transaction(self.conn, b, "buy", 1, 5000, "2026-12-01")
         self.price(a, datetime(2026, 12, 2, 10, tzinfo=UTC), 1500, 1600)
         self.price(a, datetime(2026, 12, 3, 10, tzinfo=UTC), None, 1400)  # brak mediany -> najniższa
         items = {p.item.name: p for p in portfolio.positions(self.conn)}
         self.assertEqual(items["A"].price, 1400)
         self.assertEqual(items["A"].price_source, "lowest")
-        self.assertEqual(items["A"].unrealized, 2 * 1400 - 2000)
+        self.assertEqual(items["A"].unrealized, 2 * 1400 - 3000)
         self.assertIsNone(items["B"].value)  # brak ceny
         self.assertTrue(items["Watched"].watch_only)
         self.assertTrue(items["Watched"].tracked)
 
         s = portfolio.summarize(list(items.values()))
-        self.assertEqual(s.invested, 7000)
+        self.assertEqual(s.invested, 8000)
         self.assertEqual(s.value, 2800 + 5000)  # B liczony po koszcie
         self.assertEqual(s.unpriced, 1)
         self.assertEqual(s.watch_only, 1)
@@ -294,7 +294,7 @@ class AnalysisTests(unittest.TestCase):
         for i, n in enumerate(names):
             item = db.ensure_item(self.conn, n)
             db.add_transaction(self.conn, item, "buy", 1, 1000, f"2026-0{1 + i % 3}-15",
-                               market="csfloat" if i % 2 else "steam")
+                               funds="cash" if i % 2 else "steam")
             db.save_price(self.conn, item, "PLN", None, 500 + 200 * i, 5, when=datetime(2026, 12, 20, 10, tzinfo=UTC))
         self.conn.commit()
         items = portfolio.positions(self.conn)
@@ -307,7 +307,9 @@ class AnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(sum(t["share"] for t in data["top"]), 1.0)
         self.assertEqual([m["month"] for m in data["monthly"]][:3], ["2026-01", "2026-02", "2026-03"])
         self.assertEqual(data["monthly"][0]["spent"], 4 * 1000)
-        self.assertEqual({m["label"] for m in data["markets"]}, {"CSFloat", "Steam"})
+        self.assertEqual([(f["key"], f["invested"], f["buys"]) for f in data["funds"]],
+                         [("cash", 6000, 6), ("steam", 6000, 6)])
+        self.assertEqual((data["monthly"][0]["spent_cash"], data["monthly"][0]["spent_steam"]), (2000, 2000))
         gains = [b["value"] for b in data["best_worst"]]
         self.assertEqual(gains, sorted(gains, reverse=True))
         self.assertEqual(len(data["daily"]), min(90, len(series) - 1))

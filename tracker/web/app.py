@@ -34,8 +34,8 @@ MESSAGES = {
     "skinport": "Worker pobierze ceny ze Skinporta w ciągu minuty (najczęściej raz na 5 minut).",
     "ratio": "Zapisano mnożnik zastępczy.",
     "ratio_auto": "Mnożnik zastępczy liczy się znowu z Twoich zakupów.",
-    "market": "Zapisano domyślny rynek zakupów — wycena przeliczona.",
-    "item_market": "Zmieniono rynek wszystkich zakupów tego przedmiotu.",
+    "funds": "Zapisano domyślne środki transakcji.",
+    "item_funds": "Zmieniono środki wszystkich zakupów tego przedmiotu.",
     "history": "Historia cen w kolejce — worker pobiera ją przed zwykłym odświeżeniem cen, jeden przedmiot na zapytanie.",
     "renamed": "Zmieniono nazwę — cena zostanie pobrana przy najbliższym zapytaniu workera.",
     "catalog": "Worker pobierze katalog przedmiotów w ciągu minuty.",
@@ -111,9 +111,9 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
 
     def ratio_label(kind):
         return {
-            "lots": "Twoje zakupy na CSFloacie: cena zakupu / cena Steama z dnia zakupu",
+            "lots": "Twoje zakupy: cena zakupu / cena Steama z dnia zakupu",
             "manual": "ustawiony ręcznie",
-            "purchases": "mediana Twoich zakupów na CSFloacie",
+            "purchases": "mediana Twoich zakupów za gotówkę",
             "item": "stosunek Skinport/Steam tego przedmiotu",
         }.get(kind, "")
 
@@ -128,7 +128,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
     env.filters.update(zl=zl, zl_signed=zl_signed, pct=pct, sign=sign_class, dt=local_dt, ago=ago,
                        pl_date=pl_date, num=num, thumb=thumb)
     env.globals.update(currency=currency, symbol=symbol, listing_url=listing_url, version=__version__,
-                       ratio_label=ratio_label)
+                       ratio_label=ratio_label, funds_labels=db.FUNDS_LABELS)
 
     # ---------- pomocnicze ----------
 
@@ -139,7 +139,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         conn = connect()
         try:
             ctx.setdefault("worker", worker_status(conn, config))
-            ctx.setdefault("default_market", db.default_market(conn))
+            ctx.setdefault("default_funds", db.default_funds(conn))
         finally:
             conn.close()
         ctx["msg"] = MESSAGES.get(request.query_params.get("msg", ""))
@@ -170,15 +170,15 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         )
         if cache.get("series_key") != key:
             points = portfolio.daily_series(conn, today)
-            cache["series"] = [{"d": p.day, "v": p.value, "i": p.invested, "r": p.realized, "s": p.steam}
-                               for p in points]
+            cache["series"] = [{"d": p.day, "v": p.value, "i": p.invested, "r": p.realized, "s": p.steam,
+                                "ic": p.invested_cash, "iw": p.invested_steam} for p in points]
             cache["series_key"] = key
         points = list(cache["series"])
         if points and points[-1]["d"] == today:
             if summary is None:
                 summary = portfolio.summarize(portfolio.positions(conn))
             points[-1] = {"d": today, "v": summary.value, "i": summary.invested, "r": summary.realized,
-                          "s": summary.steam_value}
+                          "s": summary.steam_value, "ic": summary.invested_cash, "iw": summary.invested_steam}
         return points
 
     def sources(conn: sqlite3.Connection) -> dict:
@@ -266,7 +266,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
         return render(request, "item.html", {
             "pos": pos, "item": pos.item, "txs": list(reversed(txs)), "prices": prices, "price_meta": price_meta,
             "hist_currency": hist_currency, "lots": {lot.tx_id: lot for lot in item_lots},
-            "default_market": lot_info.default_market,
+            "default_funds": lot_info.default_funds,
             "error": error, "form": form or {"kind": "buy", "date": db.today(tz)},
             "entry": entry, "suggestions": suggestions, "catalog_loaded": catalog_loaded,
             "rename_error": rename_error, "rename_form": rename_form or {},
@@ -297,9 +297,9 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
 
     @app.post("/item/{item_id}/tx")
     def add_tx(request: Request, item_id: int, kind: str = Form("buy"), quantity: str = Form(""),
-               price: str = Form(""), date: str = Form(""), note: str = Form(""), csfloat: str = Form(""),
+               price: str = Form(""), date: str = Form(""), note: str = Form(""), funds: str = Form(""),
                steam_ref: str = Form("")):
-        form = {"kind": kind, "quantity": quantity, "price": price, "date": date, "note": note, "csfloat": csfloat,
+        form = {"kind": kind, "quantity": quantity, "price": price, "date": date, "note": note, "funds": funds,
                 "steam_ref": steam_ref, "posted": 1}
         conn = connect()
         try:
@@ -315,20 +315,20 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
                 conn.close()
                 return item_view(request, item_id, error=str(err), form=form, status_code=400)
             db.add_transaction(conn, item_id, tx["kind"], tx["quantity"], tx["price"], tx["day"], note=note.strip(),
-                               market=_market(tx["kind"], csfloat), steam_ref=ref)
+                               funds=_funds(funds), steam_ref=ref)
         finally:
             conn.close()
         return redirect(f"/item/{item_id}?msg=tx_added")
 
-    @app.post("/item/{item_id}/market")
-    def item_market(item_id: int, market: str = Form("")):
+    @app.post("/item/{item_id}/funds")
+    def item_funds(item_id: int, funds: str = Form("")):
         conn = connect()
         try:
-            if market in db.MARKETS and db.get_item(conn, item_id) is not None:
-                db.set_item_market(conn, item_id, market)
+            if funds in db.FUNDS and db.get_item(conn, item_id) is not None:
+                db.set_item_funds(conn, item_id, funds)
         finally:
             conn.close()
-        return redirect(f"/item/{item_id}?msg=item_market")
+        return redirect(f"/item/{item_id}?msg=item_funds")
 
     @app.post("/item/{item_id}/refresh")
     def refresh(item_id: int):
@@ -360,20 +360,19 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             return render(request, "not_found.html", {}, status_code=404)
         conn = connect()
         try:
-            market = tx.market or db.default_market(conn)
+            funds = tx.funds or db.default_funds(conn)
         finally:
             conn.close()
         form = {"kind": tx.kind, "quantity": str(tx.quantity), "price": format_money(tx.unit_price, currency)
                 .replace(" " + symbol, "").replace(" ", ""), "date": tx.date, "note": tx.note or "",
-                "csfloat": "1" if market == "csfloat" else "",
-                "steam_ref": _fmt_ref(tx.steam_ref)}
+                "funds": funds, "funds_default": tx.funds is None, "steam_ref": _fmt_ref(tx.steam_ref)}
         return render(request, "tx_edit.html", {"tx": tx, "item": item, "form": form, "error": None})
 
     @app.post("/tx/{tx_id}/edit")
     def edit_tx(request: Request, tx_id: int, kind: str = Form("buy"), quantity: str = Form(""),
-                price: str = Form(""), date: str = Form(""), note: str = Form(""), csfloat: str = Form(""),
+                price: str = Form(""), date: str = Form(""), note: str = Form(""), funds: str = Form(""),
                 steam_ref: str = Form("")):
-        form = {"kind": kind, "quantity": quantity, "price": price, "date": date, "note": note, "csfloat": csfloat,
+        form = {"kind": kind, "quantity": quantity, "price": price, "date": date, "note": note, "funds": funds,
                 "steam_ref": steam_ref}
         conn = connect()
         try:
@@ -392,7 +391,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
                 return render(request, "tx_edit.html", {"tx": tx, "item": item, "form": form, "error": str(err)},
                               status_code=400)
             db.update_transaction(conn, tx_id, new["kind"], new["quantity"], new["price"], new["day"], note.strip(),
-                                  market=_market(new["kind"], csfloat), steam_ref=ref)
+                                  funds=_funds(funds), steam_ref=ref)
         finally:
             conn.close()
         return redirect(f"/item/{tx.item_id}?msg=tx_updated")
@@ -423,9 +422,9 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
     @app.post("/add")
     def add(request: Request, name: str = Form(""), quantity: str = Form(""), price: str = Form(""),
             date: str = Form(""), note: str = Form(""), watch: str = Form(""), force: str = Form(""),
-            csfloat: str = Form(""), steam_ref: str = Form("")):
+            funds: str = Form(""), steam_ref: str = Form("")):
         form = {"name": name, "quantity": quantity, "price": price, "date": date, "note": note, "watch": watch,
-                "csfloat": csfloat, "steam_ref": steam_ref, "posted": 1}
+                "funds": funds, "steam_ref": steam_ref, "posted": 1}
         conn = connect()
         try:
             try:
@@ -442,7 +441,7 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             item_id = db.ensure_item(conn, res.name or item_name, appid)
             if tx:
                 db.add_transaction(conn, item_id, "buy", tx["quantity"], tx["price"], tx["day"], note=note.strip(),
-                                   market=_market("buy", csfloat), steam_ref=ref)
+                                   funds=_funds(funds), steam_ref=ref)
         finally:
             conn.close()
         return redirect(f"/item/{item_id}?msg={'watch' if watch else 'added'}")
@@ -535,15 +534,15 @@ def create_app(db_path: str | Path, config: WorkerConfig | None = None) -> FastA
             conn.close()
         return redirect("/status?msg=ratio#wycena")
 
-    @app.post("/valuation/market")
-    def set_market(market: str = Form("")):
+    @app.post("/valuation/funds")
+    def set_funds(funds: str = Form("")):
         conn = connect()
         try:
-            if market in db.MARKETS:
-                db.set_default_market(conn, market)
+            if funds in db.FUNDS:
+                db.set_default_funds(conn, funds)
         finally:
             conn.close()
-        return redirect("/status?msg=market#wycena")
+        return redirect("/status?msg=funds#wycena")
 
     @app.post("/history/retry")
     def history_retry():
@@ -615,15 +614,13 @@ def _unknown_name(name: str, suggestions: list[str]) -> str:
     return text
 
 
-def _market(kind: str, csfloat: str) -> str | None:
-    """Checkbox „Kupione na CSFloacie”: zaznaczony = csfloat, odznaczony = steam (sprzedaż: bez rynku)."""
-    if kind != "buy":
-        return None
-    return "csfloat" if csfloat else "steam"
+def _funds(value: str) -> str | None:
+    """Pole „Środki”: gotówka albo portfel Steam (kupno: czym zapłacone, sprzedaż: gdzie trafiły pieniądze)."""
+    return value if value in db.FUNDS else None
 
 
 def _parse_ref(text: str) -> int | None:
-    """Opcjonalna cena Steama w dniu zakupu (do mnożnika zakupu z CSFloata)."""
+    """Opcjonalna cena Steama w dniu zakupu (do mnożnika zakupu)."""
     text = (text or "").strip()
     if not text:
         return None

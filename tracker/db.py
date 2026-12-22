@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DEFAULT_TZ = "Europe/Warsaw"
 
 SCHEMA = """
@@ -57,8 +58,9 @@ CREATE TABLE IF NOT EXISTS transactions (
     note        TEXT,
     estimated   INTEGER NOT NULL DEFAULT 0,                -- 1 = cena szacunkowa do poprawienia
     created_at  TEXT    NOT NULL,
-    market      TEXT,                                      -- steam | csfloat, NULL = domyślny rynek
-    steam_ref   INTEGER                                    -- cena Steama w dniu zakupu wpisana ręcznie (grosze)
+    market      TEXT,                                      -- dawny rynek (do wersji 0.7), już nieużywany
+    steam_ref   INTEGER,                                   -- cena Steama w dniu zakupu wpisana ręcznie (grosze)
+    funds       TEXT                                       -- cash | steam: czym zapłacone / gdzie trafiły pieniądze
 );
 
 CREATE INDEX IF NOT EXISTS idx_tx_item_date ON transactions (item_id, date);
@@ -129,10 +131,14 @@ _ADDED_COLUMNS = [
     ("prices", "source", "TEXT NOT NULL DEFAULT 'live'"),
     ("transactions", "market", "TEXT"),
     ("transactions", "steam_ref", "INTEGER"),
+    ("transactions", "funds", "TEXT"),
 ]
 
-MARKETS = ("steam", "csfloat")
-DEFAULT_MARKET_KEY = "default_market"
+# Środki transakcji: kupno — czym zapłacone, sprzedaż — gdzie trafiły pieniądze.
+FUNDS = ("cash", "steam")  # gotówka | portfel Steam
+FUNDS_LABELS = {"cash": "gotówka", "steam": "środki Steam"}
+DEFAULT_FUNDS_KEY = "default_funds"
+_OLD_DEFAULT_MARKET_KEY = "default_market"
 
 
 # ---------- modele ----------
@@ -168,8 +174,9 @@ class Transaction:
     note: str | None = None
     estimated: int = 0
     created_at: str = ""
-    market: str | None = None  # steam | csfloat; None = domyślny rynek
+    market: str | None = None  # dawny rynek (do wersji 0.7), nieużywany
     steam_ref: int | None = None  # cena Steama w dniu zakupu wpisana ręcznie
+    funds: str | None = None  # cash | steam; None = domyślne środki
 
 
 class ItemNotFound(Exception):
@@ -226,10 +233,24 @@ def connect(path: str | Path, tz: str = DEFAULT_TZ) -> sqlite3.Connection:
     except Exception:
         conn.close()
         raise
-    conn.execute("PRAGMA journal_mode = WAL")  # worker i panel jednocześnie
+    _wal(conn)  # worker i panel jednocześnie
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+def _wal(conn: sqlite3.Connection) -> None:
+    """Tryb WAL. Przy jednoczesnym pierwszym starcie workera i panelu przełączenie trybu potrafi od razu
+    zwrócić „database is locked” (bez czekania busy_timeout) — wtedy krótko ponawiamy."""
+    for attempt in range(100):
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as err:
+            if "locked" not in str(err) or attempt == 99:
+                conn.close()
+                raise
+            time.sleep(0.05)
 
 
 def _create_schema(conn: sqlite3.Connection) -> None:
@@ -257,7 +278,8 @@ def _migrate(conn: sqlite3.Connection, path: Path, tz: str) -> None:
     conn.execute("PRAGMA foreign_keys = OFF")  # inaczej przebudowa tabel skasowałaby historię cen
     conn.execute("BEGIN IMMEDIATE")
     try:
-        if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        old_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if old_version >= SCHEMA_VERSION:
             conn.execute("COMMIT")
             return
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -269,6 +291,8 @@ def _migrate(conn: sqlite3.Connection, path: Path, tz: str) -> None:
         else:
             _create_schema(conn)
             _add_missing_columns(conn)
+        if old_version < 7:
+            _migrate_funds(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
@@ -276,6 +300,22 @@ def _migrate(conn: sqlite3.Connection, path: Path, tz: str) -> None:
         raise
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate_funds(conn: sqlite3.Connection) -> None:
+    """Wersja 0.8: zamiast rynku zakupu (CSFloat/Steam) — środki (gotówka/portfel Steam).
+
+    Zakup z CSFloata był płacony gotówką, zakup na Steamie — środkami z portfela Steam.
+    Domyślny rynek staje się domyślnymi środkami. Działa wewnątrz transakcji z _migrate().
+    """
+    if "market" in _columns(conn, "transactions"):
+        conn.execute("UPDATE transactions SET funds = CASE market WHEN 'csfloat' THEN 'cash' "
+                     "WHEN 'steam' THEN 'steam' END WHERE funds IS NULL AND market IN ('csfloat', 'steam')")
+    old = conn.execute("SELECT value FROM meta WHERE key = ?", (_OLD_DEFAULT_MARKET_KEY,)).fetchone()
+    have = conn.execute("SELECT 1 FROM meta WHERE key = ?", (DEFAULT_FUNDS_KEY,)).fetchone()
+    if old and not have and old["value"] in ("csfloat", "steam"):
+        conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)",
+                     (DEFAULT_FUNDS_KEY, "cash" if old["value"] == "csfloat" else "steam"))
 
 
 def _migrate_v1(conn: sqlite3.Connection, tz: str) -> None:
@@ -516,14 +556,14 @@ def add_transaction(
     note: str | None = None,
     estimated: bool = False,
     commit: bool = True,
-    market: str | None = None,
+    funds: str | None = None,
     steam_ref: int | None = None,
 ) -> int:
     cur = conn.execute(
-        "INSERT INTO transactions (item_id, kind, quantity, unit_price, date, note, estimated, created_at, market, "
+        "INSERT INTO transactions (item_id, kind, quantity, unit_price, date, note, estimated, created_at, funds, "
         "steam_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (item_id, kind, quantity, unit_price, str(day), note or None, int(estimated), iso(now_utc()),
-         market if market in MARKETS else None, steam_ref if kind == "buy" and steam_ref else None),
+         funds if funds in FUNDS else None, steam_ref if kind == "buy" and steam_ref else None),
     )
     bump_revision(conn)
     if commit:
@@ -533,38 +573,38 @@ def add_transaction(
 
 def update_transaction(
     conn: sqlite3.Connection, tx_id: int, kind: str, quantity: int, unit_price: int, day: str, note: str | None,
-    market: str | None = None, steam_ref: int | None = None,
+    funds: str | None = None, steam_ref: int | None = None,
 ) -> None:
     with conn:
         conn.execute(
             "UPDATE transactions SET kind = ?, quantity = ?, unit_price = ?, date = ?, note = ?, estimated = 0, "
-            "market = ?, steam_ref = ? WHERE id = ?",
-            (kind, quantity, unit_price, day, note or None, market if market in MARKETS else None,
+            "funds = ?, steam_ref = ? WHERE id = ?",
+            (kind, quantity, unit_price, day, note or None, funds if funds in FUNDS else None,
              steam_ref if kind == "buy" and steam_ref else None, tx_id),
         )
         bump_revision(conn)
 
 
-def set_item_market(conn: sqlite3.Connection, item_id: int, market: str) -> int:
-    """Ustawia rynek wszystkich zakupów przedmiotu. Zwraca liczbę zmienionych zakupów."""
-    if market not in MARKETS:
-        raise ValueError(market)
+def set_item_funds(conn: sqlite3.Connection, item_id: int, funds: str) -> int:
+    """Ustawia środki wszystkich zakupów przedmiotu. Zwraca liczbę zmienionych zakupów."""
+    if funds not in FUNDS:
+        raise ValueError(funds)
     with conn:
-        n = conn.execute("UPDATE transactions SET market = ? WHERE item_id = ? AND kind = 'buy'",
-                         (market, item_id)).rowcount
+        n = conn.execute("UPDATE transactions SET funds = ? WHERE item_id = ? AND kind = 'buy'",
+                         (funds, item_id)).rowcount
         bump_revision(conn)
     return n
 
 
-def default_market(conn: sqlite3.Connection) -> str:
-    value = get_meta(conn, DEFAULT_MARKET_KEY)
-    return value if value in MARKETS else "steam"
+def default_funds(conn: sqlite3.Connection) -> str:
+    value = get_meta(conn, DEFAULT_FUNDS_KEY)
+    return value if value in FUNDS else "steam"
 
 
-def set_default_market(conn: sqlite3.Connection, market: str) -> None:
-    if market not in MARKETS:
-        raise ValueError(market)
-    set_meta(conn, {DEFAULT_MARKET_KEY: market})
+def set_default_funds(conn: sqlite3.Connection, funds: str) -> None:
+    if funds not in FUNDS:
+        raise ValueError(funds)
+    set_meta(conn, {DEFAULT_FUNDS_KEY: funds})
     with conn:
         bump_revision(conn)
 

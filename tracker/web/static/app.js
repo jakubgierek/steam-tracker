@@ -84,7 +84,7 @@
     var el = document.getElementById("portfolio-chart");
     if (!raw || !raw.length || !el) return;
     var f = formats(opts.symbol);
-    var points = raw.map(function (p) { return { t: dayMs(p.d), v: p.v, i: p.i, r: p.r, s: p.s }; });
+    var points = raw.map(function (p) { return { t: dayMs(p.d), v: p.v, i: p.i, r: p.r, s: p.s, ic: p.ic, iw: p.iw }; });
     var visible = points;
     var withSteam = !!opts.steam;
 
@@ -105,6 +105,10 @@
         var p = visible[i];
         var rows = [{ name: "Zysk/strata", text: f.signed(p.v - p.i), cls: signClass(p.v - p.i) }];
         if (p.r) rows.push({ name: "Zrealizowany", text: f.signed(p.r), cls: signClass(p.r) });
+        if (p.ic && p.iw) {
+          rows.push({ name: "Zainw. gotówką", text: f.money(p.ic) });
+          rows.push({ name: "Zainw. środkami Steam", text: f.money(p.iw) });
+        }
         return rows;
       }
     });
@@ -129,7 +133,7 @@
         });
       }
     }
-    var legendItems = [{ name: withSteam ? "Wartość (gotówka)" : "Wartość", cls: "key-value" }];
+    var legendItems = [{ name: withSteam ? "Wartość (wycena)" : "Wartość", old: "Wartość (gotówka)", cls: "key-value" }];
     if (withSteam) legendItems.push({ name: "Wartość wg Steama", cls: "key-lowest" });
     legendItems.push({ name: "Zainwestowano", cls: "key-invested" });
     rangeButtons(el.closest(".card"), apply);
@@ -202,7 +206,7 @@
       }
     }
     var legendItems = withCash
-      ? [{ name: raw.mixed ? "Wycena (Skinport)" : "Wycena gotówkowa", cls: "key-value" },
+      ? [{ name: raw.mixed ? "Wycena (Skinport)" : "Wycena", old: "Wycena gotówkowa", cls: "key-value" },
          { name: "Mediana na Steamie", cls: "key-lowest" }]
       : [{ name: "Mediana transakcji", cls: "key-value" }, { name: "Najniższa oferta", cls: "key-lowest" }];
     if (avg) legendItems.push({ name: "Twoja śr. cena zakupu", cls: "key-invested" });
@@ -457,9 +461,38 @@
       };
       rangeButtons(el.closest(".card"), apply);
       apply(0);
-      var items = [{ name: opts.steam ? "Zysk/strata (gotówka)" : "Zysk/strata", cls: "key-value" }];
+      var items = [{ name: opts.steam ? "Zysk/strata (wycena)" : "Zysk/strata", old: "Zysk/strata (gotówka)", cls: "key-value" }];
       if (opts.steam) items.push({ name: "Zysk/strata wg Steama", cls: "key-lowest" });
       StChart.legend(el.closest(".card").querySelector(".legend"), chart, items, "st-legend-pl");
+    }
+
+    // gotówka i środki Steam w czasie
+    var fEl = document.getElementById("funds-chart");
+    if (fEl && raw.funds_series.length) {
+      var fPoints = raw.funds_series.map(function (p) { return { t: dayMs(p.d), c: p.c, w: p.w }; });
+      var fVisible = fPoints;
+      var fChart = StChart.line(fEl, {
+        series: [{ name: "Gotówka", color: "var(--series-1)", endDot: true },
+                 { name: "Środki Steam", label: "Steam", color: "var(--series-2)", endDot: true }],
+        endLabels: true, fmtTick: f.tick, fmtValue: f.money,
+        title: function (t) { return dateLong(t); },
+        extra: function (i) {
+          var p = fVisible[i];
+          var sum = (p.c || 0) + (p.w || 0);
+          var rows = [{ name: "Razem", text: f.money(sum) }];
+          if (sum) rows.push({ name: "Udział gotówki", text: pctText(p.c / sum) });
+          return rows;
+        }
+      });
+      var fApply = function (days) {
+        fVisible = sliceByDays(fPoints, days);
+        fChart.update({ x: fVisible.map(function (p) { return p.t; }),
+                        ys: [fVisible.map(function (p) { return p.c; }), fVisible.map(function (p) { return p.w; })] });
+      };
+      rangeButtons(fEl.closest(".card"), fApply);
+      fApply(0);
+      StChart.legend(fEl.closest(".card").querySelector(".legend"), fChart,
+                     [{ name: "Gotówka", cls: "key-cash" }, { name: "Środki Steam", cls: "key-steam" }], "st-legend-funds");
     }
 
     // zmiana dzienna
@@ -493,6 +526,12 @@
         extra: function (k) {
           var m = raw.monthly[k];
           var rows = [{ name: "Transakcje kupna", text: nf0.format(m.buys) }];
+          if (m.spent_cash && m.spent_steam) {
+            rows.push({ name: "Gotówką", text: f.money(m.spent_cash) });
+            rows.push({ name: "Środkami Steam", text: f.money(m.spent_steam) });
+          } else if (m.spent) {
+            rows.push({ name: "Zapłacone", text: m.spent_cash ? "gotówką" : "środkami Steam" });
+          }
           if (m.received) rows.push({ name: "Sprzedaże", text: f.money(m.received) });
           return rows;
         }
@@ -518,8 +557,9 @@
     bars("bw-bars", raw.best_worst.map(function (b) {
       return { label: b.label, value: b.value, text: f.signed(b.value), sub: signedPct(b.pct), href: "/item/" + b.id };
     }), { signed: true });
-    bars("mk-bars", raw.markets.map(function (m) {
-      return { label: m.label, value: m.value, text: f.money(m.value), sub: pctText(m.share) };
+    bars("mk-bars", raw.funds.filter(function (m) { return m.invested; }).map(function (m) {
+      return { label: m.label, value: m.invested, text: f.money(m.invested), sub: pctText(m.share), cls: m.key,
+               title: "wydane łącznie " + f.money(m.spent) + " · ze sprzedaży " + f.money(m.received) };
     }));
   }
 

@@ -455,3 +455,29 @@ a.hbar-label:hover { text-decoration: underline; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* ---------- środki: gotówka / portfel Steam ---------- */
+.field { display: grid; gap: 0.35rem; font-size: 0.85rem; color: var(--text-2); }
+.field .seg { margin-top: 0.05rem; }
+.stat-split { display: grid; gap: 0.1rem; margin-top: 0.4rem; padding-top: 0.4rem; border-top: 1px solid var(--line);
+  font-size: 0.74rem; color: var(--text-3); }
+.stat-split span { display: flex; flex-wrap: wrap; align-items: center; gap: 0 0.4rem; min-width: 0; }
+.stat-split b { color: var(--text-2); font-weight: 600; white-space: nowrap; }
+.stat-split b.pos { color: var(--pos); }
+.stat-split b.neg { color: var(--neg); }
+.fdot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; margin-right: 0.35rem;
+  background: var(--series-1); vertical-align: 0.05em; }
+.stat-split .fdot { margin-right: 0; }
+.fdot.steam { background: var(--series-2); }
+.key-cash { background: var(--series-1); }
+.key-steam { background: var(--series-2); }
+.hbar-fill.cash { background: var(--series-1); }
+.hbar-fill.steam { background: var(--series-2); }
+.badge-cash { color: var(--text); background: rgba(74, 143, 240, 0.12); border-color: rgba(74, 143, 240, 0.32); }
+.badge-steam { color: var(--text); background: rgba(226, 116, 44, 0.12); border-color: rgba(226, 116, 44, 0.32); }
+.funds-table { margin-top: 1rem; }
+.lot-badges { display: inline-flex; gap: 0.3rem; white-space: nowrap; }
+.funds-table tbody th { font-size: 0.85rem; font-weight: 500; text-transform: none; letter-spacing: 0;
+  color: var(--text-2); white-space: nowrap; border-bottom-color: var(--line); }
+.funds-table tbody tr:last-child th { border-bottom: 0; }
+.funds-table thead th { white-space: nowrap; }

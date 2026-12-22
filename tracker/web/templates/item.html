@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_funds.html" import funds_field %}
 {% block title %}{{ item.name }} · Steam Tracker{% endblock %}
 {% block content %}
 <p class="crumbs"><a href="/">← Portfel</a></p>
@@ -117,20 +118,19 @@
     {% if txs %}
     <div class="table-scroll">
       <table class="data tx">
-        <thead><tr><th>Data</th><th>Rodzaj</th><th class="num">Ilość</th><th class="num">Cena/szt.</th><th class="m-hide">Rynek</th><th><span class="sr-only">Akcje</span></th></tr></thead>
+        <thead><tr><th>Data</th><th>Rodzaj</th><th class="num">Ilość</th><th class="num">Cena/szt.</th><th class="m-hide">Środki · vs Steam</th><th><span class="sr-only">Akcje</span></th></tr></thead>
         <tbody>
         {% for t in txs %}
           <tr>
             <td>{{ t.date | pl_date }}</td>
-            <td>{{ 'kupno' if t.kind == 'buy' else 'sprzedaż' }}{% set lot0 = lots.get(t.id) %}{% if lot0 %}<span class="m-only muted small">{{ 'CSFloat ' ~ (lot0.ratio | num(2) if lot0.ratio else '?') if lot0.market == 'csfloat' else 'Steam' }}</span>{% endif %}{% if t.estimated %} <span class="badge badge-warn">≈ szacunkowa</span>{% endif %}{% if t.note %}<div class="muted small">{{ t.note }}</div>{% endif %}</td>
+            <td>{{ 'kupno' if t.kind == 'buy' else 'sprzedaż' }}{% set f0 = t.funds or default_funds %}<span class="m-only muted small">{{ 'gotówka' if f0 == 'cash' else 'środki Steam' }}{% set lot0 = lots.get(t.id) %}{% if lot0 %} · ×{{ lot0.ratio | num(2) if lot0.ratio else '?' }}{% endif %}</span>{% if t.estimated %} <span class="badge badge-warn">≈ szacunkowa</span>{% endif %}{% if t.note %}<div class="muted small">{{ t.note }}</div>{% endif %}</td>
             <td class="num">{{ t.quantity }}</td>
             <td class="num">{{ t.unit_price | zl }}{% if t.quantity > 1 %}<div class="muted small">razem {{ (t.unit_price * t.quantity) | zl }}</div>{% endif %}</td>
             {% set lot = lots.get(t.id) %}
-            {% set dflt = '' if t.market else ' · rynek domyślny (zmień w edycji)' %}
-            <td class="m-hide">{% if not lot %}<span class="muted">—</span>
-              {% elif lot.market == 'csfloat' %}<span class="badge badge-csfloat nowrap" title="mnożnik = Twoja cena / cena Steama w dniu zakupu{{ dflt }}">CSFloat {% if lot.ratio %}{{ lot.ratio | num(2) }}{% else %}?{% endif %}</span>
-                <div class="muted small lot-ref">{% if lot.own %}Steam wtedy: {{ lot.steam_then | zl }}{% if lot.steam_manual %} (ręcznie){% endif %}{% elif lot.ratio %}⏳ brak ceny Steama — zastępczy{% else %}⏳ czeka na historię{% endif %}</div>
-              {% else %}<span class="badge" title="wycena po cenie Steama{{ dflt }}">Steam</span>{% endif %}</td>
+            {% set f = t.funds or default_funds %}
+            {% set dflt = '' if t.funds else ' · domyślne środki (zmień w edycji)' %}
+            <td class="m-hide"><span class="lot-badges"><span class="badge {{ 'badge-cash' if f == 'cash' else 'badge-steam' }} nowrap" title="{{ ('zapłacone gotówką' if f == 'cash' else 'zapłacone środkami Steam') if t.kind == 'buy' else ('pieniądze do ręki (gotówka)' if f == 'cash' else 'pieniądze na portfel Steam') }}{{ dflt }}">{{ 'Gotówka' if f == 'cash' else 'Steam' }}</span>{% if lot %}<span class="badge badge-csfloat nowrap" title="mnożnik = Twoja cena / cena Steama w dniu zakupu (najwyżej 1)">×{% if lot.ratio %}{{ lot.ratio | num(2) }}{% else %}?{% endif %}</span>{% endif %}</span>
+              {% if lot %}<div class="muted small lot-ref">{% if lot.own %}Steam wtedy: <span class="nowrap">{{ lot.steam_then | zl }}</span>{% if lot.steam_manual %} (ręcznie){% endif %}{% elif lot.ratio and lot.funds == 'cash' %}⏳ brak ceny Steama — zastępczy{% elif lot.ratio %}⏳ brak ceny Steama — liczę ×1{% else %}⏳ czeka na historię{% endif %}</div>{% endif %}</td>
             <td class="row-actions">
               <a href="/tx/{{ t.id }}/edit">edytuj</a>
               <form method="post" action="/tx/{{ t.id }}/delete" data-confirm="Usunąć tę transakcję?"><button type="submit" class="link-danger">usuń</button></form>
@@ -141,10 +141,10 @@
       </table>
     </div>
     {% if pos.holding.bought %}
-    <form method="post" action="/item/{{ item.id }}/market" class="ratio-form market-form">
-      <span class="muted small">Wszystkie zakupy tego przedmiotu:</span>
-      <button class="btn btn-ghost btn-sm" type="submit" name="market" value="csfloat">CSFloat</button>
-      <button class="btn btn-ghost btn-sm" type="submit" name="market" value="steam">Steam</button>
+    <form method="post" action="/item/{{ item.id }}/funds" class="ratio-form market-form">
+      <span class="muted small">Wszystkie zakupy tego przedmiotu zapłacone:</span>
+      <button class="btn btn-ghost btn-sm" type="submit" name="funds" value="cash">gotówką</button>
+      <button class="btn btn-ghost btn-sm" type="submit" name="funds" value="steam">środkami Steam</button>
     </form>
     {% endif %}
     {% else %}
@@ -169,8 +169,7 @@
         <label>Data<input name="date" type="date" value="{{ form.date or today }}" max="{{ today }}"></label>
         <label>Notatka<input name="note" value="{{ form.note or '' }}" maxlength="200" autocomplete="off"></label>
       </div>
-      {% set csf = (form.csfloat if form.posted else (form.csfloat if form.csfloat is defined else default_market == 'csfloat')) %}
-      <label class="check"><input type="checkbox" name="csfloat" value="1" {% if csf %}checked{% endif %}> Kupione na CSFloacie (przy kupnie)</label>
+      {{ funds_field(form.funds if form.posted else default_funds, "funds-label", "Kupno: czym zapłaciłeś — gotówką (np. na CSFloacie) czy środkami z portfela Steam. Sprzedaż: gdzie trafiły pieniądze.") }}
       <label>Cena Steama w dniu zakupu (opcjonalnie)<input name="steam_ref" inputmode="decimal" value="{{ form.steam_ref or '' }}" placeholder="pusto = z historii Steama" autocomplete="off"></label>
       <p class="muted small">Przy sprzedaży wpisz kwotę, którą dostałeś za sztukę (po prowizji rynku).</p>
       <button class="btn" type="submit">Zapisz</button>

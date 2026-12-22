@@ -11,7 +11,7 @@
     </div>
     <div class="hero-note">
       {% if s.cash_priced %}Wycena gotówkowa: mediana sprzedaży na Skinporcie · na Steamie {{ s.steam_value | zl }}
-      {% elif s.cash_estimated %}Wycena gotówkowa: zakupy z CSFloata liczone ceną Steama × (Twoja cena / cena Steama z dnia zakupu) · na Steamie {{ s.steam_value | zl }} · <a href="/status#wycena">jak to działa</a>
+      {% elif s.cash_estimated %}Wycena: cena Steama × (Twoja cena / cena Steama z dnia zakupu) · po samych cenach Steama <span class="nowrap">{{ s.steam_value | zl }}</span> · <a href="/status#wycena">jak to działa</a>
       {% else %}Wycena: mediana transakcji na Steamie{% endif %}
     </div>
   </div>
@@ -20,6 +20,7 @@
       <div class="stat-label">Zainwestowano</div>
       <div class="stat-value">{{ s.invested | zl }}</div>
       <div class="stat-sub">koszt posiadanych</div>
+      {% if s.invested %}<div class="stat-split" title="Część kosztu posiadanych przedmiotów zapłacona gotówką i środkami z portfela Steam"><span><i class="fdot cash" aria-hidden="true"></i>gotówka <b>{{ s.invested_cash | zl }}</b></span><span><i class="fdot steam" aria-hidden="true"></i>Steam <b>{{ s.invested_steam | zl }}</b></span></div>{% endif %}
     </div>
     <div class="stat">
       <div class="stat-label">Od wczoraj</div>
@@ -30,6 +31,7 @@
       <div class="stat-label">Zrealizowany</div>
       <div class="stat-value {{ s.realized | sign }}">{{ s.realized | zl_signed }}</div>
       <div class="stat-sub">ze sprzedaży</div>
+      {% if s.received_cash or s.received_steam %}<div class="stat-split" title="Zysk/strata ze sprzedaży wg tego, gdzie trafiły pieniądze"><span><i class="fdot cash" aria-hidden="true"></i>gotówka <b class="{{ s.realized_cash | sign }}">{{ s.realized_cash | zl_signed }}</b></span><span><i class="fdot steam" aria-hidden="true"></i>Steam <b class="{{ s.realized_steam | sign }}">{{ s.realized_steam | zl_signed }}</b></span></div>{% endif %}
     </div>
     <div class="stat">
       <div class="stat-label">Pozycje</div>
@@ -62,7 +64,7 @@
   {% if series %}
   <div class="legend" aria-hidden="true">
     {% set cashy = s.cash_priced or s.cash_estimated %}
-    <span><i class="key key-value"></i>{% if cashy %}Wartość (gotówka){% else %}Wartość (mediana Steam){% endif %}</span>
+    <span><i class="key key-value"></i>{% if cashy %}Wartość (wycena){% else %}Wartość (mediana Steam){% endif %}</span>
     {% if cashy %}<span><i class="key key-lowest"></i>Wartość wg Steama</span>{% endif %}
     <span><i class="key key-invested"></i>Zainwestowano</span>
   </div>
@@ -115,9 +117,7 @@
             <span>
             <a href="/item/{{ p.item.id }}">{{ p.item.name }}</a>{% if p.tx_count and p.qty %}<span class="m-only muted small">{{ p.qty }} szt.</span>{% endif %}
             {% if p.watch_only %}<span class="badge">obserwowany</span>{% endif %}
-            {% if p.markets == ('csfloat',) %}<span class="badge badge-csfloat" title="{% if p.ratio %}cena Steama × {{ p.ratio | num(2) }} (Twoje zakupy / cena Steama z dnia zakupu){% endif %}{% if p.pending %} · {{ p.pending }} zak. czeka na historię cen{% endif %}">CSFloat{% if p.ratio %} {{ p.ratio | num(2) }}{% endif %}{% if p.pending %} ⏳{% endif %}</span>
-            {% elif p.markets == ('steam',) %}<span class="badge">Steam</span>
-            {% elif p.markets %}<span class="badge badge-csfloat" title="zakupy na Steamie i CSFloacie{% if p.ratio %} · mnożnik {{ p.ratio | num(2) }}{% endif %}">Steam + CSFloat</span>{% endif %}
+            {% if p.pending and p.qty %}<span class="badge" title="{{ p.pending }} zak. za gotówkę bez ceny Steama z dnia zakupu — czeka na historię cen">⏳ historia</span>{% endif %}
             {% if p.closed %}<span class="badge">sprzedany</span>{% endif %}
             {% if p.estimated %}<span class="badge badge-warn" title="Cena zakupu szacunkowa — popraw">≈ cena zakupu</span>{% endif %}
             {% if catalog_loaded and not e and p.item.appid == 730 %}<a class="badge badge-err" href="/item/{{ p.item.id }}#rename" title="Nazwy nie ma w katalogu — kliknij, żeby poprawić">? popraw nazwę</a>

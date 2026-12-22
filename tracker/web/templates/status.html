@@ -56,22 +56,22 @@ Przedmiot jest odpytywany najczęściej co {{ w.min_age_hours | num(0) }} h; dro
 
 {% set r = rinfo %}
 <section class="card" id="wycena">
-  <h2>Wycena gotówkowa</h2>
-  <p>Każdy zakup ma rynek. <strong>Steam</strong>: wycena po cenie Steama. <strong>CSFloat</strong>: cena Steama × (Twoja cena / cena Steama z dnia zakupu) — osobno dla każdego zakupu, bo ceny Steama są w środkach portfela, których nie da się wypłacić.</p>
+  <h2>Wycena i środki</h2>
+  <p>Każdy zakup jest porównany z ceną Steama z dnia zakupu: wycena = cena Steama × (Twoja cena / cena Steama wtedy), najwyżej pełna cena Steama. Kupiłeś 25% taniej niż na Steamie — przedmiot jest wyceniany 25% poniżej bieżącej ceny Steama.</p>
+  <p>Każda transakcja ma też <strong>środki</strong>: przy kupnie — czy zapłaciłeś gotówką (np. na CSFloacie), czy środkami z portfela Steam; przy sprzedaży — gdzie trafiły pieniądze. 1 zł z portfela liczy się jak 1 zł gotówki; podział widać w podsumowaniu i na stronie <a href="/analysis">Analiza</a>.</p>
   <p class="muted small">
-    Zakupy: {{ r.csfloat_total }} z CSFloata, {{ r.steam_total }} ze Steama.
-    {% if r.csfloat_total %}Cenę Steama z dnia zakupu ma {{ r.csfloat_n }} z {{ r.csfloat_total }} zakupów z CSFloata{% if r.median %} — płacisz tam typowo <strong>{{ r.median | num(2) }}</strong> ceny Steama (mediana){% endif %}.
-    Pozostałe dostają mnożnik zastępczy: {% if r.fallback %}<strong>{{ r.fallback | num(2) }}</strong> ({{ ratio_label(r.fallback_kind) }}){% else %}brak — do czasu pobrania historii liczone po cenie Steama{% endif %}.{% endif %}
+    Zakupy: {{ r.cash_total }} za gotówkę, {{ r.steam_total }} za środki Steam. Cenę Steama z dnia zakupu ma {{ r.priced }} z {{ r.total }}{% if r.median %} · za gotówkę płacisz typowo <strong>{{ r.median | num(2) }}</strong> ceny Steama{% endif %}{% if r.steam_median %} · środkami Steam <strong>{{ r.steam_median | num(2) }}</strong>{% endif %} (mediana).
+    {% if r.total > r.priced %}Zakupy bez ceny Steama z tamtego dnia: za środki Steam liczone ×1, za gotówkę mnożnik zastępczy: {% if r.fallback %}<strong>{{ r.fallback | num(2) }}</strong> ({{ ratio_label(r.fallback_kind) }}){% else %}brak — do czasu pobrania historii liczone po cenie Steama{% endif %}.{% endif %}
   </p>
-  <form method="post" action="/valuation/market" class="ratio-form">
+  <form method="post" action="/valuation/funds" class="ratio-form">
     <fieldset class="seg">
-      <legend class="sr-only">Domyślny rynek zakupów</legend>
-      <label><input type="radio" name="market" value="csfloat" {% if r.default_market == 'csfloat' %}checked{% endif %}> CSFloat</label>
-      <label><input type="radio" name="market" value="steam" {% if r.default_market == 'steam' %}checked{% endif %}> Steam</label>
+      <legend class="sr-only">Domyślne środki</legend>
+      <label><input type="radio" name="funds" value="cash" {% if r.default_funds == 'cash' %}checked{% endif %}> Gotówka</label>
+      <label><input type="radio" name="funds" value="steam" {% if r.default_funds != 'cash' %}checked{% endif %}> Środki Steam</label>
     </fieldset>
-    <button class="btn btn-ghost" type="submit">Ustaw jako domyślny rynek</button>
+    <button class="btn btn-ghost" type="submit">Ustaw jako domyślne środki</button>
   </form>
-  <p class="muted small">Domyślny rynek dotyczy zakupów bez zaznaczonego rynku (np. z importu). Pojedynczy zakup zmienisz na stronie przedmiotu: „edytuj” → „Kupione na CSFloacie”.</p>
+  <p class="muted small">Domyślne środki są zaznaczone w nowych transakcjach i dotyczą transakcji bez wpisanych środków (np. z importu bez tej kolumny). Pojedynczą transakcję zmienisz na stronie przedmiotu: „edytuj” → „Środki”.</p>
   {% if ratio_error %}<p class="alert">Mnożnik musi być liczbą od 0,1 do 2, np. 0,75.</p>{% endif %}
   <form method="post" action="/valuation/ratio" class="ratio-form">
     <label>Mnożnik zastępczy<input name="ratio" inputmode="decimal" placeholder="{{ (r.median or 0.75) | num(2) }}" value="{{ r.manual | num(2) if r.manual else '' }}" autocomplete="off"></label>

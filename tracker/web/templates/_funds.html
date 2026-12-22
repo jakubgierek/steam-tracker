@@ -1,0 +1,10 @@
+{% macro funds_field(value, id, hint) -%}
+<div class="field" role="group" aria-labelledby="{{ id }}">
+  <span id="{{ id }}" class="field-label">Środki</span>
+  <div class="seg">
+    <label><input type="radio" name="funds" value="cash" {% if value == 'cash' %}checked{% endif %}> Gotówka</label>
+    <label><input type="radio" name="funds" value="steam" {% if value != 'cash' %}checked{% endif %}> Środki Steam</label>
+  </div>
+  <span class="muted small">{{ hint }}</span>
+</div>
+{%- endmacro %}

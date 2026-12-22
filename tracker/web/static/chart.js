@@ -384,7 +384,7 @@
       b.type = "button";
       html("i", "key " + it.cls, b);
       b.appendChild(document.createTextNode(it.name));
-      var off = hidden.indexOf(it.name) >= 0;
+      var off = hidden.indexOf(it.name) >= 0 || (it.old && hidden.indexOf(it.old) >= 0);  // old: dawna nazwa serii
       b.setAttribute("aria-pressed", String(!off));
       chart.series[si].hidden = off;
       b.addEventListener("click", function () {
@@ -528,7 +528,7 @@
   // ---------- poziome paski (podział, ranking) ----------
 
   /**
-   * rows: [{ label, value, text (wartość do pokazania), sub (np. %), href, title }]
+   * rows: [{ label, value, text (wartość do pokazania), sub (np. %), href, title, cls (kolor paska) }]
    * cfg: { signed: true = paski od środka w lewo/prawo wg znaku }
    */
   function hbars(root, rows, cfg) {
@@ -542,7 +542,7 @@
       var label = html(r.href ? "a" : "span", "hbar-label", li, r.label);
       if (r.href) label.href = r.href;
       var track = html("span", "hbar-track", li);
-      var bar = html("span", "hbar-fill" + (cfg.signed ? (r.value >= 0 ? " pos" : " neg") : ""), track);
+      var bar = html("span", "hbar-fill" + (cfg.signed ? (r.value >= 0 ? " pos" : " neg") : "") + (r.cls ? " " + r.cls : ""), track);
       var pct = Math.max(Math.abs(r.value) / max * (cfg.signed ? 50 : 100), r.value ? 0.8 : 0);
       bar.style.width = pct + "%";
       if (cfg.signed) bar.style[r.value >= 0 ? "left" : "right"] = "50%";

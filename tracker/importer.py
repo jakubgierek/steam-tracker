@@ -2,9 +2,9 @@
 
 Kolumny (średnik, przecinek albo tabulator; nagłówek opcjonalny):
 
-    nazwa;ilość;cena;data;typ;rynek;cena_steam
-    AK-47 | Redline (Field-Tested);2;52,10;2026-11-03
-    https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026;;csfloat
+    nazwa;ilość;cena;data;typ;środki;cena_steam
+    AK-47 | Redline (Field-Tested);2;52,10;2026-11-03;;steam
+    https://steamcommunity.com/market/listings/730/Revolution%20Case;50;4,20;03.11.2026;;gotówka
     Dreams & Nightmares Case;10;7,50;2026-12-01;sprzedaż
     Kilowatt Case;;;;;obserwowany
 
@@ -12,9 +12,11 @@ Kolumny (średnik, przecinek albo tabulator; nagłówek opcjonalny):
   * ilość i cena za sztukę — razem albo wcale (sama nazwa = tylko obserwowanie ceny),
   * data — RRRR-MM-DD albo DD.MM.RRRR; pusta = dzisiaj,
   * typ — kupno (domyślnie) albo sprzedaż,
-  * rynek — steam albo csfloat (przy kupnie; puste = domyślny rynek z panelu) albo obserwowany
-    (tylko obserwowanie ceny, bez ilości i ceny — to samo co sama nazwa),
-  * cena_steam — opcjonalnie: cena Steama w dniu zakupu (do mnożnika zakupu z CSFloata);
+  * środki — gotówka albo steam (kupno: czym zapłacone, sprzedaż: gdzie trafiły pieniądze;
+    puste = domyślne środki z panelu) albo obserwowany (tylko obserwowanie ceny, bez ilości
+    i ceny — to samo co sama nazwa). Stara kolumna „rynek” też działa: csfloat = gotówka,
+    steam = środki Steam,
+  * cena_steam — opcjonalnie: cena Steama w dniu zakupu, z którą porównany jest zakup;
     pusta = z historii Steama.
 
 Import jest „wszystko albo nic”: przy jakimkolwiek błędzie nic nie jest zapisywane.
@@ -51,7 +53,7 @@ class Row:
     quantity: int | None
     unit_price: int | None
     day: str | None
-    market: str | None = None
+    funds: str | None = None  # cash | steam; None = domyślne
     steam_ref: int | None = None
 
 
@@ -116,20 +118,21 @@ def parse_kind(text: str) -> str:
     raise InputError(f"nieznany typ: „{text}” (kupno albo sprzedaż)")
 
 
-CSFLOAT_WORDS = {"csfloat", "cs float", "float", "cf", "csf"}
-STEAM_WORDS = {"steam", "scm", "s"}
+# „csfloat” i podobne zostają z dawnej kolumny „rynek” (zakupy z CSFloata były płacone gotówką)
+CASH_WORDS = {"gotówka", "gotowka", "got", "g", "cash", "pln", "zł", "zl", "csfloat", "cs float", "float", "cf", "csf"}
+STEAM_WORDS = {"steam", "środki steam", "srodki steam", "portfel", "portfel steam", "wallet", "scm", "s"}
 WATCH_WORDS = {"obserwowany", "obserwuj", "obserwowane", "obserwacja", "watch", "watchlist", "o"}
 
 
-def parse_market(text: str) -> str | None:
-    t = (text or "").strip().lower()
+def parse_funds(text: str) -> str | None:
+    t = " ".join((text or "").strip().lower().split())
     if not t:
         return None
-    if t in CSFLOAT_WORDS:
-        return "csfloat"
+    if t in CASH_WORDS:
+        return "cash"
     if t in STEAM_WORDS:
         return "steam"
-    raise InputError(f"nieznany rynek: „{text}” (steam albo csfloat)")
+    raise InputError(f"nieznane środki: „{text}” (gotówka albo steam)")
 
 
 def _delimiter(text: str) -> str:
@@ -154,13 +157,13 @@ def parse_csv(text: str, today: str | None = None, default_appid: int = 730) -> 
         if n == 1 and cells[0].lower() in HEADER_WORDS:
             continue
         cells += [""] * (7 - len(cells))
-        name, qty, price, day, kind, market, ref = cells[:7]
+        name, qty, price, day, kind, funds, ref = cells[:7]
         try:
             appid, name = parse_name(name, default_appid)
-            watch = market.strip().lower() in WATCH_WORDS or kind.strip().lower() in WATCH_WORDS
+            watch = funds.strip().lower() in WATCH_WORDS or kind.strip().lower() in WATCH_WORDS
             if watch:
                 if qty or price:
-                    raise InputError("obserwowany przedmiot nie ma ilości ani ceny (usuń je albo zmień rynek)")
+                    raise InputError("obserwowany przedmiot nie ma ilości ani ceny (usuń je albo wpisz środki)")
                 rows.append(Row(n, appid, name, None, None, None, None))
                 continue
             if not qty and not price:
@@ -178,7 +181,7 @@ def parse_csv(text: str, today: str | None = None, default_appid: int = 730) -> 
                 except InputError:
                     raise InputError(f"niepoprawna cena Steama w dniu zakupu: „{ref}”")
             rows.append(Row(n, appid, name, row_kind, parse_quantity(qty), parse_amount(price),
-                            parse_day(day, today), parse_market(market) if row_kind == "buy" else None, steam_ref))
+                            parse_day(day, today), parse_funds(funds), steam_ref))
         except InputError as err:
             errors.append(f"wiersz {n}: {err}")
     return rows, errors
@@ -235,16 +238,16 @@ def _fmt_amount(cents: int) -> str:
 def export_csv(conn: sqlite3.Connection) -> str:
     """Wszystkie transakcje (i obserwowane przedmioty) w tym samym formacie, który przyjmuje import.
 
-    Każdy zakup ma wpisany rynek (także ten domyślny), a obserwowane przedmioty — „obserwowany”,
+    Każda transakcja ma wpisane środki (także domyślne), a obserwowane przedmioty — „obserwowany”,
     więc plik da się wczytać z powrotem (np. do nowej bazy) bez zmian i bez zależności od ustawień.
     """
     from urllib.parse import quote
 
     out = io.StringIO()
     writer = csv.writer(out, delimiter=";", lineterminator="\r\n")
-    writer.writerow(["nazwa", "ilość", "cena", "data", "typ", "rynek", "cena_steam"])
+    writer.writerow(["nazwa", "ilość", "cena", "data", "typ", "środki", "cena_steam"])
     items = {i.id: i for i in db.list_items(conn)}
-    default_market = db.default_market(conn)
+    default_funds = db.default_funds(conn)
 
     def name_of(item) -> str:
         if item.appid == 730:
@@ -259,7 +262,7 @@ def export_csv(conn: sqlite3.Connection) -> str:
         with_tx.add(item.id)
         writer.writerow([name_of(item), t.quantity, _fmt_amount(t.unit_price), t.date,
                          "kupno" if t.kind == "buy" else "sprzedaż",
-                         (t.market or default_market) if t.kind == "buy" else "",
+                         "gotówka" if (t.funds or default_funds) == "cash" else "steam",
                          _fmt_amount(t.steam_ref) if t.steam_ref else ""])
     for item in sorted(items.values(), key=lambda i: i.name.lower()):
         if item.id not in with_tx:
@@ -284,7 +287,7 @@ def apply_rows(conn: sqlite3.Connection, rows: list[Row]) -> ImportResult:
                 watch += 1
                 continue
             db.add_transaction(conn, item_id, r.kind, r.quantity, r.unit_price, r.day,
-                               note="import CSV", commit=False, market=r.market, steam_ref=r.steam_ref)
+                               note="import CSV", commit=False, funds=r.funds, steam_ref=r.steam_ref)
             tx += 1
     after = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
     return ImportResult(new_items=after - before, transactions=tx, watch_only=watch)

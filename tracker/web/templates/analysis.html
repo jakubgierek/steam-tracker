@@ -38,6 +38,21 @@
   </section>
 </div>
 
+<section class="card chart-card" aria-labelledby="funds-title">
+  <div class="card-head">
+    <h2 id="funds-title">Gotówka i środki Steam w czasie</h2>
+    <div class="range" role="group" aria-label="Zakres wykresu">
+      <button type="button" data-days="30">1 mies.</button>
+      <button type="button" data-days="90">3 mies.</button>
+      <button type="button" data-days="365">1 rok</button>
+      <button type="button" data-days="0" aria-pressed="true">Całość</button>
+    </div>
+  </div>
+  <div class="legend"></div>
+  <div id="funds-chart" class="chart" role="img" aria-label="Wykres: ile z zainwestowanej kwoty to gotówka, a ile środki ze Steama, w czasie"></div>
+  <p class="chart-note">Koszt posiadanych przedmiotów na koniec dnia, podzielony na to, czym za nie zapłaciłeś. Sprzedaż zdejmuje koszt z obu części proporcjonalnie.</p>
+</section>
+
 <div class="grid-2">
   <section class="card chart-card" aria-labelledby="cat-title">
     <h2 id="cat-title">Podział wg kategorii</h2>
@@ -58,9 +73,22 @@
     <div id="bw-bars"></div>
   </section>
   <section class="card chart-card" aria-labelledby="mk-title">
-    <h2 id="mk-title">Rynek zakupu</h2>
-    <p class="muted small card-sub">Wartość sztuk kupionych na CSFloacie i na Steamie{% if data.median_ratio %} · na CSFloacie płacisz typowo {{ data.median_ratio | num(2) }} ceny Steama{% endif %}</p>
+    <h2 id="mk-title">Gotówka czy środki Steam</h2>
+    <p class="muted small card-sub">Koszt posiadanych przedmiotów wg tego, czym zapłaciłeś</p>
     <div id="mk-bars"></div>
+    {% set fc, fs = data.funds[0], data.funds[1] %}
+    <div class="table-scroll">
+      <table class="data funds-table">
+        <thead><tr><th scope="col"><span class="sr-only">Kwota</span></th><th scope="col" class="num"><i class="fdot cash" aria-hidden="true"></i>Gotówka</th><th scope="col" class="num"><i class="fdot steam" aria-hidden="true"></i>Środki Steam</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Koszt posiadanych</th><td class="num strong">{{ fc.invested | zl }}</td><td class="num strong">{{ fs.invested | zl }}</td></tr>
+          <tr><th scope="row">Wydane na zakupy</th><td class="num">{{ fc.spent | zl }}<div class="muted small">{{ fc.buys }} zak.</div></td><td class="num">{{ fs.spent | zl }}<div class="muted small">{{ fs.buys }} zak.</div></td></tr>
+          <tr><th scope="row">Ze sprzedaży</th><td class="num">{{ fc.received | zl }}{% if fc.sells %}<div class="muted small">{{ fc.sells }} sprz.</div>{% endif %}</td><td class="num">{{ fs.received | zl }}{% if fs.sells %}<div class="muted small">{{ fs.sells }} sprz.</div>{% endif %}</td></tr>
+          <tr><th scope="row">Zysk ze sprzedaży</th><td class="num {{ fc.realized | sign }}">{{ fc.realized | zl_signed }}</td><td class="num {{ fs.realized | sign }}">{{ fs.realized | zl_signed }}</td></tr>
+        </tbody>
+      </table>
+    </div>
+    {% if data.median_ratio or data.steam_median_ratio %}<p class="muted small">Typowo płacisz{% if data.median_ratio %} za gotówkę <strong>{{ data.median_ratio | num(2) }}</strong>{% endif %}{% if data.median_ratio and data.steam_median_ratio %},{% endif %}{% if data.steam_median_ratio %} środkami Steam <strong>{{ data.steam_median_ratio | num(2) }}</strong>{% endif %} ceny Steama z dnia zakupu (mediana).</p>{% endif %}
   </section>
 </div>
 <script type="application/json" id="analysis-data">{{ data | tojson }}</script>

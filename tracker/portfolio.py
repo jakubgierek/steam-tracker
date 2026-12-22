@@ -6,10 +6,15 @@ Różnica między ceną sprzedaży a tym kosztem to zysk zrealizowany.
 
 Wycena (cena „gotówkowa”, czyli ile przedmiot jest wart za prawdziwe pieniądze):
   1. mediana sprzedaży na Skinporcie (moduł `skinport`), jeśli Skinport jest dostępny,
-  2. inaczej cena Steama × mnożnik przedmiotu (oznaczone jako szacunek). Każdy zakup ma rynek:
-     Steam (mnożnik 1) albo CSFloat (mnożnik = cena zakupu / cena Steama z dnia zakupu).
-     Mnożnik przedmiotu to średnia mnożników jego zakupów ważona liczbą sztuk. Zakup z CSFloata
-     bez ceny Steama z tamtego dnia dostaje mnożnik zastępczy (ręczny albo medianę pozostałych).
+  2. inaczej cena Steama × mnożnik przedmiotu (oznaczone jako szacunek). Każdy zakup jest
+     porównany z ceną Steama z dnia zakupu: mnożnik = cena zakupu / cena Steama wtedy (najwyżej 1).
+     Mnożnik przedmiotu to średnia mnożników jego zakupów ważona liczbą sztuk. Zakup bez ceny
+     Steama z tamtego dnia: za środki Steam mnożnik 1, za gotówkę mnożnik zastępczy (ręczny
+     albo mediana pozostałych zakupów za gotówkę).
+
+Środki: każda transakcja ma środki — gotówka albo portfel Steam (kupno: czym zapłacone,
+sprzedaż: gdzie trafiły pieniądze). 1 zł z portfela liczy się jak 1 zł gotówki; środki
+służą tylko do pokazania, ile zainwestowałeś gotówki, a ile środków ze Steama.
 Cena Steama to mediana ostatnich transakcji, a gdy jej nie ma — najniższa oferta.
 Na wykresie dni sprzed pierwszej ceny ze Skinporta liczymy z historii Steama przeskalowanej
 stosunkiem Skinport/Steam z pierwszego dnia, w którym są obie ceny tego przedmiotu.
@@ -66,38 +71,50 @@ class Lot:
     day: str
     quantity: int
     paid: int
-    market: str  # steam | csfloat (już z domyślnym rynkiem)
+    funds: str  # cash | steam (już z domyślnymi środkami)
     steam_then: int | None  # cena Steama z dnia zakupu (albo kilku dni przed)
-    own: float | None  # cena zakupu / cena Steama wtedy (tylko CSFloat)
+    own: float | None  # cena zakupu / cena Steama wtedy (najwyżej 1)
     ratio: float | None = None  # mnożnik użyty w wycenie (z zastępczym, gdy brak własnego)
     steam_manual: bool = False  # cena Steama z dnia zakupu wpisana ręcznie
+    funds_default: bool = False  # środki nie wpisane przy zakupie — wzięte z domyślnych
 
 
 @dataclass
 class RatioInfo:
-    """Jak liczona jest wycena gotówkowa zakupów z CSFloata."""
+    """Jak liczona jest wycena: porównanie zakupów z ceną Steama z dnia zakupu."""
 
-    default_market: str = "steam"
-    fallback: float | None = None  # mnożnik dla zakupów z CSFloata bez ceny Steama z dnia zakupu
+    default_funds: str = "steam"
+    fallback: float | None = None  # mnożnik zakupów za gotówkę bez ceny Steama z dnia zakupu
     fallback_kind: str | None = None  # manual | purchases
     manual: float | None = None
-    median: float | None = None  # mediana własnych stosunków zakupów z CSFloata
-    csfloat_n: int = 0  # zakupy z CSFloata z ceną Steama z dnia zakupu
-    csfloat_total: int = 0
+    median: float | None = None  # mediana własnych mnożników zakupów za gotówkę
+    cash_n: int = 0  # zakupy za gotówkę z ceną Steama z dnia zakupu
+    cash_total: int = 0
+    steam_n: int = 0  # zakupy za środki Steam z ceną Steama z dnia zakupu
     steam_total: int = 0
+    steam_median: float | None = None  # mediana mnożników zakupów za środki Steam
 
     @property
     def active(self) -> bool:
-        return self.csfloat_total > 0
+        return self.cash_total + self.steam_total > 0
+
+    @property
+    def total(self) -> int:
+        return self.cash_total + self.steam_total
+
+    @property
+    def priced(self) -> int:
+        return self.cash_n + self.steam_n
 
 
 def lots(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[list[Lot], RatioInfo]:
-    """Zakupy z mnożnikami: Steam = 1, CSFloat = cena zakupu / cena Steama z dnia zakupu.
+    """Zakupy z mnożnikami: cena zakupu / cena Steama z dnia zakupu (najwyżej 1).
 
-    Zakup z CSFloata bez ceny Steama z tamtego dnia (np. historia jeszcze się nie pobrała)
-    dostaje mnożnik zastępczy: ręczny albo medianę pozostałych zakupów z CSFloata.
+    Zakup bez ceny Steama z tamtego dnia (np. historia jeszcze się nie pobrała): za środki
+    Steam mnożnik 1 (kupione po cenie Steama), za gotówkę mnożnik zastępczy — ręczny albo
+    mediana pozostałych zakupów za gotówkę.
     """
-    info = RatioInfo(default_market=db.default_market(conn))
+    info = RatioInfo(default_funds=db.default_funds(conn))
     manual = db.get_meta(conn, MANUAL_RATIO_KEY)
     try:
         info.manual = float(manual) if manual else None
@@ -106,7 +123,8 @@ def lots(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[list[Lot
     # cena Steama z dnia zakupu: średnia z najbliższego dnia z ceną — najpierw do tygodnia wstecz,
     # potem do 3 dni po zakupie
     rows = conn.execute(
-        "SELECT t.id, t.item_id, t.date, t.quantity, t.unit_price, COALESCE(t.market, ?) AS market, t.steam_ref, "
+        "SELECT t.id, t.item_id, t.date, t.quantity, t.unit_price, COALESCE(t.funds, ?) AS funds, "
+        "t.funds IS NULL AS funds_default, t.steam_ref, "
         "COALESCE("
         " (SELECT AVG(COALESCE(p.median, p.lowest)) FROM prices p WHERE p.item_id = t.item_id AND p.day = "
         "   (SELECT MAX(q.day) FROM prices q WHERE q.item_id = t.item_id AND q.day <= t.date "
@@ -116,32 +134,38 @@ def lots(conn: sqlite3.Connection, item_id: int | None = None) -> tuple[list[Lot
         "    AND q.day <= date(t.date, ?) AND COALESCE(q.median, q.lowest) IS NOT NULL))"
         ") AS steam "
         "FROM transactions t WHERE t.kind = 'buy' ORDER BY t.date, t.id",
-        (info.default_market, f"-{RATIO_LOOKBACK_DAYS} days", f"+{RATIO_LOOKAHEAD_DAYS} days"),
+        (info.default_funds, f"-{RATIO_LOOKBACK_DAYS} days", f"+{RATIO_LOOKAHEAD_DAYS} days"),
     ).fetchall()
     out = []
     for r in rows:
         manual = r["steam_ref"] is not None
         steam = r["steam_ref"] if manual else (round(r["steam"]) if r["steam"] is not None else None)
         own = None
-        if r["market"] == "csfloat" and r["unit_price"] > 0 and steam:
+        if r["unit_price"] > 0 and steam:
             own = _ratio(r["unit_price"], steam)
             if own is not None:
                 own = min(own, 1.0)  # drożej niż na Steamie: wycena nie wyżej niż cena Steama
-        out.append(Lot(r["id"], r["item_id"], r["date"], r["quantity"], r["unit_price"], r["market"],
-                       steam, own, steam_manual=manual))
-    csf = [lot for lot in out if lot.market == "csfloat"]
-    info.csfloat_total = len(csf)
-    info.steam_total = len(out) - len(csf)
-    owns = [lot.own for lot in csf if lot.own is not None]
-    info.csfloat_n = len(owns)
+        out.append(Lot(r["id"], r["item_id"], r["date"], r["quantity"], r["unit_price"], r["funds"],
+                       steam, own, steam_manual=manual, funds_default=bool(r["funds_default"])))
+    cash = [lot for lot in out if lot.funds == "cash"]
+    wallet = [lot for lot in out if lot.funds != "cash"]
+    info.cash_total, info.steam_total = len(cash), len(wallet)
+    owns = [lot.own for lot in cash if lot.own is not None]
+    info.cash_n = len(owns)
     info.median = _median(owns) if owns else None
+    wallet_owns = [lot.own for lot in wallet if lot.own is not None]
+    info.steam_n = len(wallet_owns)
+    info.steam_median = _median(wallet_owns) if wallet_owns else None
     if info.manual:
         info.fallback, info.fallback_kind = info.manual, "manual"
-    elif info.median and info.csfloat_n >= MIN_FALLBACK_LOTS:
+    elif info.median and info.cash_n >= MIN_FALLBACK_LOTS:
         # kilka zakupów to za mało (np. same najnowsze, zanim pobierze się historia) — wtedy bez zastępczego
         info.fallback, info.fallback_kind = info.median, "purchases"
     for lot in out:
-        lot.ratio = 1.0 if lot.market == "steam" else (lot.own if lot.own is not None else info.fallback)
+        if lot.own is not None:
+            lot.ratio = lot.own
+        else:
+            lot.ratio = info.fallback if lot.funds == "cash" else 1.0
     if item_id is not None:
         out = [lot for lot in out if lot.item_id == item_id]
     return out, info
@@ -178,7 +202,11 @@ def item_ratios(lot_list: list[Lot]) -> dict[int, float | None]:
 
 @dataclass
 class Holding:
-    """Stan jednego przedmiotu po zastosowaniu transakcji."""
+    """Stan jednego przedmiotu po zastosowaniu transakcji.
+
+    Pola *_cash / *_steam dzielą kwoty wg środków (gotówka / portfel Steam). Koszt posiadanych
+    sztuk jest wspólny (średni koszt), więc sprzedaż zdejmuje go z obu części proporcjonalnie.
+    """
 
     qty: int = 0
     cost: int = 0  # koszt posiadanych sztuk, w groszach
@@ -187,23 +215,53 @@ class Holding:
     sold: int = 0
     spent: int = 0  # łącznie wydane na zakupy
     received: int = 0  # łącznie otrzymane ze sprzedaży
+    cost_cash: int = 0
+    cost_steam: int = 0
+    spent_cash: int = 0
+    spent_steam: int = 0
+    received_cash: int = 0
+    received_steam: int = 0
+    realized_cash: int = 0
+    realized_steam: int = 0
 
-    def apply(self, kind: str, quantity: int, unit_price: int) -> None:
+    def apply(self, kind: str, quantity: int, unit_price: int, funds: str | None = None) -> None:
+        cash = funds == "cash"  # bez podanych środków: portfel Steam
+        amount = quantity * unit_price
         if kind == "buy":
             self.qty += quantity
-            self.cost += quantity * unit_price
+            self.cost += amount
             self.bought += quantity
-            self.spent += quantity * unit_price
+            self.spent += amount
+            if cash:
+                self.cost_cash += amount
+                self.spent_cash += amount
+            else:
+                self.cost_steam += amount
+                self.spent_steam += amount
         else:
             sold = min(quantity, self.qty)  # sprzedaż ponad stan jest blokowana przy zapisie
             if sold <= 0:
                 return
             removed = round(self.cost * sold / self.qty)
-            self.realized += sold * unit_price - removed
+            rem_cash = min(max(round(self.cost_cash * sold / self.qty), 0), removed)
+            rem_steam = removed - rem_cash
+            if rem_steam > self.cost_steam:  # zaokrąglenia: żadna część nie spada poniżej zera
+                rem_steam = self.cost_steam
+                rem_cash = removed - rem_steam
+            gain = sold * unit_price - removed
+            self.realized += gain
             self.cost -= removed
+            self.cost_cash -= rem_cash
+            self.cost_steam -= rem_steam
             self.qty -= sold
             self.sold += sold
             self.received += sold * unit_price
+            if cash:
+                self.received_cash += sold * unit_price
+                self.realized_cash += gain
+            else:
+                self.received_steam += sold * unit_price
+                self.realized_steam += gain
 
     def value_at(self, price: int | None) -> int:
         return self.qty * price if price is not None else self.cost
@@ -232,8 +290,8 @@ class Position:
     cash: sqlite3.Row | None = None  # ostatnia cena ze Skinporta (price, day, volume, win)
     ratio: float | None = None  # mnożnik ceny Steama do szacunku wyceny gotówkowej
     ratio_kind: str | None = None  # lots | None
-    markets: tuple = ()  # rynki zakupów: ("csfloat",), ("steam",) albo oba
-    pending: int = 0  # zakupy z CSFloata bez ceny Steama z dnia zakupu (czekają na historię)
+    funds: tuple = ()  # środki zakupów: ("cash",), ("steam",) albo oba
+    pending: int = 0  # zakupy za gotówkę bez ceny Steama z dnia zakupu (czekają na historię)
 
     @property
     def steam_price(self) -> int | None:
@@ -330,28 +388,29 @@ def _attach_cash(conn: sqlite3.Connection, positions_: list[Position], lot_list:
     if lot_list is None:
         lot_list, _ = lots(conn)
     ratios = item_ratios(lot_list)
-    markets: dict[int, set] = {}
+    funds: dict[int, set] = {}
     pending: dict[int, int] = {}
     for lot in lot_list:
-        markets.setdefault(lot.item_id, set()).add(lot.market)
-        if lot.market == "csfloat" and lot.own is None:
+        funds.setdefault(lot.item_id, set()).add(lot.funds)
+        if lot.funds == "cash" and lot.own is None:
             pending[lot.item_id] = pending.get(lot.item_id, 0) + 1
     for p in positions_:
         p.cash = cash.get(p.item.id)
         p.ratio = ratios.get(p.item.id)
         p.ratio_kind = "lots" if p.ratio else None
-        p.markets = tuple(sorted(markets.get(p.item.id, ())))
+        p.funds = tuple(sorted(funds.get(p.item.id, ())))
         p.pending = pending.get(p.item.id, 0)
 
 
 def positions(conn: sqlite3.Connection) -> list[Position]:
     items = db.list_items(conn)
     by_id = {i.id: Position(item=i, holding=Holding()) for i in items}
+    default = db.default_funds(conn)
     for tx in db.list_transactions(conn):  # posortowane po dacie
         pos = by_id.get(tx.item_id)
         if pos is None:
             continue
-        pos.holding.apply(tx.kind, tx.quantity, tx.unit_price)
+        pos.holding.apply(tx.kind, tx.quantity, tx.unit_price, tx.funds or default)
         pos.tx_count += 1
         pos.estimated = pos.estimated or bool(tx.estimated)
     out = list(by_id.values())
@@ -364,8 +423,9 @@ def position(conn: sqlite3.Connection, item_id: int) -> Position | None:
     if item is None:
         return None
     pos = Position(item=item, holding=Holding())
+    default = db.default_funds(conn)
     for tx in db.list_transactions(conn, item_id):
-        pos.holding.apply(tx.kind, tx.quantity, tx.unit_price)
+        pos.holding.apply(tx.kind, tx.quantity, tx.unit_price, tx.funds or default)
         pos.tx_count += 1
         pos.estimated = pos.estimated or bool(tx.estimated)
     _attach_cash(conn, [pos], lots(conn, item_id)[0])
@@ -385,6 +445,14 @@ class Summary:
     steam_value: int = 0  # ta sama wartość po cenach Steama (środki portfela Steam)
     cash_priced: int = 0  # pozycje z ceną ze Skinporta
     cash_estimated: int = 0  # pozycje wycenione szacunkiem (Steam × stosunek)
+    invested_cash: int = 0  # koszt posiadanych: część zapłacona gotówką
+    invested_steam: int = 0  # …i środkami z portfela Steam
+    spent_cash: int = 0  # łącznie wydane na zakupy (także sprzedanych sztuk)
+    spent_steam: int = 0
+    received_cash: int = 0  # łącznie otrzymane ze sprzedaży
+    received_steam: int = 0
+    realized_cash: int = 0
+    realized_steam: int = 0
 
     @property
     def unrealized(self) -> int:
@@ -402,7 +470,14 @@ class Summary:
 def summarize(items: list[Position]) -> Summary:
     s = Summary()
     for p in items:
+        h = p.holding
         s.realized += p.realized
+        s.spent_cash += h.spent_cash
+        s.spent_steam += h.spent_steam
+        s.received_cash += h.received_cash
+        s.received_steam += h.received_steam
+        s.realized_cash += h.realized_cash
+        s.realized_steam += h.realized_steam
         if p.watch_only:
             s.watch_only += 1
         if p.qty <= 0:
@@ -410,6 +485,8 @@ def summarize(items: list[Position]) -> Summary:
         s.positions += 1
         s.units += p.qty
         s.invested += p.cost
+        s.invested_cash += h.cost_cash
+        s.invested_steam += h.cost_steam
         s.value += p.holding.value_at(p.price)
         s.steam_value += p.holding.value_at(p.steam_price)
         if p.price is None:
@@ -433,6 +510,8 @@ class SeriesPoint:
     invested: int
     realized: int
     steam: int = 0  # wycena po cenach Steama
+    invested_cash: int = 0  # część zainwestowanej kwoty zapłacona gotówką
+    invested_steam: int = 0  # …i środkami z portfela Steam
 
 
 @dataclass
@@ -490,7 +569,7 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
 
     Zaczyna się od pierwszego zakupu (albo pierwszej ceny, jeśli jest wcześniejsza).
     Cena przedmiotu przechodzi na kolejne dni, dopóki nie pojawi się nowa. Mnożnik
-    przedmiotu (CSFloat/Steam) obejmuje zakupy do danego dnia.
+    przedmiotu (zakupy / cena Steama z dnia zakupu) obejmuje zakupy do danego dnia.
     """
     tls = _timelines(conn)
     if not tls:
@@ -504,6 +583,7 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
     if start > today:
         return []
     lot_by_tx = {lot.tx_id: lot for lot in lots(conn)[0]}
+    default_funds = db.default_funds(conn)
     junction = {item_id: tl.ratio for item_id, tl in tls.items()}
 
     # zdarzenia cenowe: (dzień, kolejność, przedmiot, rodzaj, cena) — w tym samym dniu Skinport po Steamie
@@ -514,7 +594,7 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
     events.sort()
 
     states: dict[int, _ItemState] = {}
-    value = invested = realized = steam_total = 0
+    value = invested = realized = steam_total = inv_cash = inv_steam = 0
     ti = ei = 0
     n_tx, n_ev = len(txs), len(events)
     out: list[SeriesPoint] = []
@@ -530,7 +610,8 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
                 st = states[t.item_id] = _ItemState()
             h = st.holding
             old_v, old_s, old_c, old_r = h.value_at(st.price), h.value_at(st.steam), h.cost, h.realized
-            h.apply(t.kind, t.quantity, t.unit_price)
+            old_cc, old_cs = h.cost_cash, h.cost_steam
+            h.apply(t.kind, t.quantity, t.unit_price, t.funds or default_funds)
             if t.kind == "buy" and t.id in lot_by_tx:
                 st.mix.add(lot_by_tx[t.id])
             st.price = st.effective(junction.get(t.item_id))
@@ -538,6 +619,8 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
             steam_total += h.value_at(st.steam) - old_s
             invested += h.cost - old_c
             realized += h.realized - old_r
+            inv_cash += h.cost_cash - old_cc
+            inv_steam += h.cost_steam - old_cs
         while ei < n_ev and events[ei][0] <= d:
             _, _, item_id, kind, price = events[ei]
             ei += 1
@@ -560,7 +643,7 @@ def daily_series(conn: sqlite3.Connection, today: str | None = None) -> list[Ser
             st.price = st.effective(junction.get(item_id))
             value += h.value_at(st.price) - old_v
             steam_total += h.value_at(st.steam) - old_s
-        out.append(SeriesPoint(d, value, invested, realized, steam_total))
+        out.append(SeriesPoint(d, value, invested, realized, steam_total, inv_cash, inv_steam))
         day += timedelta(days=1)
     return out
 
